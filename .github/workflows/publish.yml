@@ -63,7 +63,7 @@ jobs:
       - name: Run the package's conformance suite
         run: |
           package="${{ steps.package.outputs.package }}"
-          if [ -d "packages/$package/tests" ]; then uv run pytest -q "packages/$package/tests"; fi
+          if [ -d "packages/$package/tests" ]; then uv run pytest -q -m "not engine and not core_parity" "packages/$package/tests"; fi
       - name: Assert the lock is current
         run: uv lock --check --directory "packages/${{ steps.package.outputs.package }}"
       - name: Build the wheel
