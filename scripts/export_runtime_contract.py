@@ -55,6 +55,7 @@ from cruxible_provider_runtime.operations import (  # noqa: E402
     OPERATION_SIGNATURE_DOMAIN,
     ContractRef,
     OperationRefusal,
+    OperationSecretSlot,
     ProviderOperation,
     operation_signature_digest,
 )
@@ -71,6 +72,7 @@ _MODELS: dict[str, type[Any]] = {
     "ContractRef": ContractRef,
     "ImplementationManifest": ImplementationManifest,
     "OperationRefusal": OperationRefusal,
+    "OperationSecretSlot": OperationSecretSlot,
     "PackageRegistration": PackageRegistration,
     "ProtocolVersion": protocol.ProtocolVersion,
     "ProviderErrorPayload": ProviderErrorPayload,
