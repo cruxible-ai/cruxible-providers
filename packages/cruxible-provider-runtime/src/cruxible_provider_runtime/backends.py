@@ -22,6 +22,7 @@ against a fake driver.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 from collections.abc import Callable, Mapping, Sequence
@@ -74,22 +75,28 @@ _HASH_FAILURE_TOKENS: tuple[str, ...] = (
     "--require-hashes",
     "in the hashes",
 )
-_LINK_MODE_FAILURE_TOKENS: tuple[str, ...] = (
-    "failed to clone",
-    "failed to hardlink",
-    "failed to link",
-    "hardlink",
-    "hard link",
-    "reflink",
-    "clonefile",
-    "cross-device link",
-    "invalid cross-device",
-    "operation not supported",
-    "not supported on",
-    "function not implemented",
-    "too many links",
-    "link-mode",
-    "link mode",
+_TERMINAL_INSTALL_RE = re.compile(
+    r"not (?:a )?supported(?: wheel)? on this platform"
+    r"|no solution found"
+    r"|invalid value .*--link-mode"
+)
+_CLONE_FAILURE_RE = re.compile(
+    r"failed to (?:clone|reflink)\b"
+    r"|\b(?:clonefile|ficlone|reflink)\b.{0,80}"
+    r"(?:not supported|unsupported|failed|os error (?:18|22|38|45|95)"
+    r"|enotsup|eopnotsupp|exdev|enosys|einval)"
+    r"|\bclone(?:d|ing)?\b.{0,80}"
+    r"(?:operation not supported|cross-device link|os error (?:18|38|45|95)"
+    r"|enotsup|eopnotsupp|exdev|enosys)"
+    r"|\b(?:invalid )?cross-device link\b"
+)
+_HARDLINK_FAILURE_RE = re.compile(
+    r"failed to (?:hard[- ]?link|link)\b"
+    r"|\bhard[- ]?link(?:ing)?\b.{0,80}"
+    r"(?:not supported|unsupported|failed|cross-device|too many links|"
+    r"os error (?:18|31|38|45|95)|exdev|emlink|enotsup|eopnotsupp|enosys)"
+    r"|\b(?:invalid )?cross-device link\b"
+    r"|\btoo many links\b"
 )
 
 
@@ -103,11 +110,23 @@ def _link_mode_candidates(link_mode: LinkMode) -> tuple[UvLinkMode, ...]:
     return ("copy",)
 
 
-def _is_link_mode_failure(stderr: bytes) -> bool:
+def _is_link_mode_failure(stderr: bytes, *, mode: UvLinkMode | None = None) -> bool:
+    """Return True only when ``stderr`` reports a filesystem link-operation failure."""
+
     text = stderr.decode("utf-8", "replace").lower()
     if "hash" in text and any(token in text for token in _HASH_FAILURE_TOKENS):
         return False
-    return any(token in text for token in _LINK_MODE_FAILURE_TOKENS)
+    if _TERMINAL_INSTALL_RE.search(text):
+        return False
+    if mode == "clone":
+        return _CLONE_FAILURE_RE.search(text) is not None
+    if mode == "hardlink":
+        return _HARDLINK_FAILURE_RE.search(text) is not None
+    if mode == "copy":
+        return False
+    return (
+        _CLONE_FAILURE_RE.search(text) is not None or _HARDLINK_FAILURE_RE.search(text) is not None
+    )
 
 
 def _run_with_link_mode_fallback(
@@ -130,7 +149,7 @@ def _run_with_link_mode_fallback(
         last_mode = mode
         if outcome.returncode == 0:
             return outcome, mode
-        if index + 1 < len(candidates) and _is_link_mode_failure(outcome.stderr):
+        if index + 1 < len(candidates) and _is_link_mode_failure(outcome.stderr, mode=mode):
             continue
         return outcome, mode
     assert last_outcome is not None
@@ -585,6 +604,7 @@ class UvSyncBuilder:
         requirements: Path,
         *,
         link_mode: UvLinkMode = "clone",
+        find_links: Path | None = None,
     ) -> list[str]:
         return [
             uv,
@@ -592,6 +612,7 @@ class UvSyncBuilder:
             "sync",
             "--require-hashes",
             "--no-index",
+            *(["--find-links", str(find_links)] if find_links is not None else []),
             "--no-config",
             "--link-mode",
             link_mode,
@@ -676,8 +697,7 @@ class UvSyncBuilder:
         artifact.write_bytes(request.fetcher.fetch_url(pin.url, pin.sha256, pin.name))
 
         deps_dir = target / "dependencies"
-        sync_requirements_lines: list[str] = []
-        retained_requirements_lines: list[str] = []
+        requirements_lines: list[str] = []
         for dependency in request.resolved.distributions:
             if (
                 dependency.kind != "wheel"
@@ -692,30 +712,16 @@ class UvSyncBuilder:
             destination = deps_dir / dependency.filename
             destination.parent.mkdir(exist_ok=True)
             destination.write_bytes(request.fetcher.fetch(dependency))
-            sync_line = (
-                f"{dependency.name} @ {destination.resolve().as_uri()} "
-                f"--hash={dependency.artifact_id}"
+            requirements_lines.append(
+                f"{dependency.name}=={dependency.version} --hash={dependency.artifact_id}"
             )
-            sync_requirements_lines.append(sync_line)
-            if self._retain_dependency_wheels:
-                retained_requirements_lines.append(sync_line)
-            else:
-                retained_requirements_lines.append(
-                    f"{dependency.name}=={dependency.version} --hash={dependency.artifact_id}"
-                )
-
-        if self._retain_dependency_wheels:
-            sync_requirements = requirements
-            requirements.write_text("\n".join(retained_requirements_lines) + "\n", encoding="utf-8")
-        else:
-            sync_requirements = target / ".sync-requirements.txt"
-            sync_requirements.write_text(
-                "\n".join(sync_requirements_lines) + "\n", encoding="utf-8"
-            )
-            requirements.write_text("\n".join(retained_requirements_lines) + "\n", encoding="utf-8")
+        # Keep requirements.txt portable (no ephemeral staging file:// URIs) in
+        # both retain_dependency_wheels modes; offline sync locates wheels via
+        # --find-links against dependencies/.
+        requirements.write_text("\n".join(requirements_lines) + "\n", encoding="utf-8")
 
         candidates = _link_mode_candidates(self._link_mode)
-        used_modes: set[UvLinkMode] = set()
+        find_links = deps_dir if deps_dir.is_dir() else None
         try:
             created = run_with_budget(
                 [
@@ -737,18 +743,18 @@ class UvSyncBuilder:
                     stderr=created.stderr.decode("utf-8", "replace")[-2000:],
                 )
 
-            synced, sync_mode = _run_with_link_mode_fallback(
+            synced, _sync_mode = _run_with_link_mode_fallback(
                 candidates,
                 lambda mode: self.sync_argv(
                     executable,
                     self.interpreter(target),
-                    sync_requirements,
+                    requirements,
                     link_mode=mode,
+                    find_links=find_links,
                 ),
                 budgets=budgets,
                 env=env,
             )
-            used_modes.add(sync_mode)
             if synced.returncode != 0:
                 raise refuse(
                     RefusalCode.ARTIFACT_HASH_MISMATCH,
@@ -757,12 +763,10 @@ class UvSyncBuilder:
                     stderr=synced.stderr.decode("utf-8", "replace")[-2000:],
                 )
         finally:
-            if not self._retain_dependency_wheels:
-                sync_requirements.unlink(missing_ok=True)
-                if deps_dir.exists():
-                    shutil.rmtree(deps_dir)
+            if not self._retain_dependency_wheels and deps_dir.exists():
+                shutil.rmtree(deps_dir)
 
-        installed, install_mode = _run_with_link_mode_fallback(
+        installed, _install_mode = _run_with_link_mode_fallback(
             candidates,
             lambda mode: self.install_root_argv(
                 executable,
@@ -773,7 +777,6 @@ class UvSyncBuilder:
             budgets=budgets,
             env=env,
         )
-        used_modes.add(install_mode)
         if installed.returncode != 0:
             raise refuse(
                 RefusalCode.ENVIRONMENT_DIVERGENCE,

@@ -269,6 +269,42 @@ def test_link_mode_fallback_retries_only_link_errors(monkeypatch: pytest.MonkeyP
     assert failed_mode == "clone"
     assert tried == ["clone"]
 
+    # Unrelated or ambiguous install errors must be terminal without retrying every link mode.
+    terminal_messages = [
+        b"error: package foo-1.0 is not supported on this platform",
+        b"error: wheel foo-1.0-cp311-win_amd64.whl is not a supported wheel on this platform",
+        b"error: invalid value 'clone' for '--link-mode <LINK_MODE>'",
+        b"error: failed to install wheel: permission denied (os error 13)",
+        b"error: function not implemented while reading archive metadata",
+        b"error: no solution found when resolving dependencies",
+        b"error: hardlink mentioned in package README error description",
+    ]
+    for msg in terminal_messages:
+        tried.clear()
+
+        def fake_terminal(argv: list[str], _msg: bytes = msg, **_kwargs: Any) -> ProcessOutcome:
+            tried.append(argv[argv.index("--link-mode") + 1])
+            return ProcessOutcome(stdout=b"", stderr=_msg, returncode=1, duration_seconds=0.01)
+
+        monkeypatch.setattr("cruxible_provider_runtime.backends.run_with_budget", fake_terminal)
+        res, used_mode = _run_with_link_mode_fallback(
+            _link_mode_candidates("auto"),
+            lambda m: ["uv", "pip", "sync", "--link-mode", m],
+            budgets=Budgets(wall_clock_seconds=10.0, output_bytes=1024),
+            env={},
+        )
+        assert res.returncode == 1
+        assert used_mode == "clone"
+        assert tried == ["clone"], f"unexpected retry for stderr: {msg!r}"
+
+    # Mode-specific link errors: too many links (EMLINK) applies to hardlink, not clone.
+    assert not _is_link_mode_failure(b"error: Too many links (os error 31)", mode="clone")
+    assert _is_link_mode_failure(b"error: Too many links (os error 31)", mode="hardlink")
+    assert _is_link_mode_failure(
+        b"error: Failed to clone files: Operation not supported (os error 45)", mode="clone"
+    )
+    assert _is_link_mode_failure(b"error: Invalid cross-device link (os error 18)", mode="hardlink")
+
 
 def test_dependency_wheels_removed_by_default_and_retained_when_requested(
     wheel_repo: tuple[str, Path, DistributionPin, ResolvedSet, Path],
@@ -329,11 +365,60 @@ def test_dependency_wheels_removed_by_default_and_retained_when_requested(
     )
     retained_wheel = archived / "dependencies" / dep_wheel.name
     assert retained_wheel.read_bytes() == dep_wheel.read_bytes()
+    archived_req = (archived / "requirements.txt").read_text(encoding="utf-8")
+    assert archived_req == req_text
+    assert "file://" not in archived_req
+    assert ".staging-" not in archived_req
     archived_seal = verify_execution_seal(archived, shared_runtime_dir=runtime_dir)
     assert f"dependencies/{dep_wheel.name}" in {entry.path for entry in archived_seal.files}
 
     saved = _dir_logical_bytes(archived) - _dir_logical_bytes(deduped)
     assert saved >= dep_wheel.stat().st_size
+
+    # Replay archived requirements.txt offline after MaterializationCache publication
+    # (staging dir has been renamed to sha256-<digest>).
+    cache = MaterializationCache(tmp_path / "archive-cache", shared_runtime_dir=runtime_dir)
+    archive_builder = UvSyncBuilder(
+        python_executable=sys.executable,
+        shared_runtime_dir=runtime_dir,
+        retain_dependency_wheels=True,
+    )
+    backend = LocalEnvBackend(cache, fetcher, archive_builder)
+    digest = materialization_digest(resolved, distribution_sha256=pin.sha256)
+    published = backend.materialize(digest, resolved, lock_path=lock_path, distribution=pin)
+    published_req = (published / "requirements.txt").read_text(encoding="utf-8")
+    assert "file://" not in published_req
+    assert ".staging-" not in published_req
+
+    replay_venv = tmp_path / "replay-venv"
+    uv = shutil.which("uv")
+    assert uv is not None
+    mk = subprocess.run(
+        [uv, "venv", "--no-config", "--python", sys.executable, str(replay_venv)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mk.returncode == 0, mk.stderr
+    replay = subprocess.run(
+        UvSyncBuilder.sync_argv(
+            uv,
+            replay_venv / "bin" / "python",
+            published / "requirements.txt",
+            find_links=published / "dependencies",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert replay.returncode == 0, replay.stderr
+    check_import = subprocess.run(
+        [str(replay_venv / "bin" / "python"), "-c", "import sample_dep; assert sample_dep.OK"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_import.returncode == 0, check_import.stderr
 
     rmtree_readonly(runtime_dir)
 
