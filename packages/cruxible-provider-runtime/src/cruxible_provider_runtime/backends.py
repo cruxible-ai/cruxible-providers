@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Mapping, Sequence
+import stat
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
@@ -52,11 +53,100 @@ from .runtime_store import (
     SharedRuntimeRecord,
     ensure_shared_runtime,
     file_sha256,
+    iter_tree_entries,
     parse_execution_seal,
     resolve_sealed_runtime_root,
     scan_environment_tree,
     verify_shared_runtime_dir,
 )
+
+UvLinkMode = Literal["clone", "hardlink", "copy"]
+LinkMode = Literal["clone", "auto", "hardlink", "copy"]
+
+_VALID_LINK_MODES: frozenset[str] = frozenset({"clone", "auto", "hardlink", "copy"})
+_HASH_FAILURE_TOKENS: tuple[str, ...] = (
+    "mismatch",
+    "do not match",
+    "did not match",
+    "required hashes",
+    "--require-hashes",
+    "in the hashes",
+)
+_LINK_MODE_FAILURE_TOKENS: tuple[str, ...] = (
+    "failed to clone",
+    "failed to hardlink",
+    "failed to link",
+    "hardlink",
+    "hard link",
+    "reflink",
+    "clonefile",
+    "cross-device link",
+    "invalid cross-device",
+    "operation not supported",
+    "not supported on",
+    "function not implemented",
+    "too many links",
+    "link-mode",
+    "link mode",
+)
+
+
+def _link_mode_candidates(link_mode: LinkMode) -> tuple[UvLinkMode, ...]:
+    if link_mode == "clone":
+        return ("clone", "copy")
+    if link_mode == "auto":
+        return ("clone", "hardlink", "copy")
+    if link_mode == "hardlink":
+        return ("hardlink", "copy")
+    return ("copy",)
+
+
+def _is_link_mode_failure(stderr: bytes) -> bool:
+    text = stderr.decode("utf-8", "replace").lower()
+    if "hash" in text and any(token in text for token in _HASH_FAILURE_TOKENS):
+        return False
+    return any(token in text for token in _LINK_MODE_FAILURE_TOKENS)
+
+
+def _run_with_link_mode_fallback(
+    candidates: tuple[UvLinkMode, ...],
+    build_argv: Callable[[UvLinkMode], list[str]],
+    *,
+    budgets: Budgets,
+    env: Mapping[str, str],
+) -> tuple[ProcessOutcome, UvLinkMode]:
+    last_outcome: ProcessOutcome | None = None
+    last_mode: UvLinkMode = candidates[-1]
+    for index, mode in enumerate(candidates):
+        outcome = run_with_budget(
+            build_argv(mode),
+            stdin_bytes=b"",
+            budgets=budgets,
+            env=env,
+        )
+        last_outcome = outcome
+        last_mode = mode
+        if outcome.returncode == 0:
+            return outcome, mode
+        if index + 1 < len(candidates) and _is_link_mode_failure(outcome.stderr):
+            continue
+        return outcome, mode
+    assert last_outcome is not None
+    return last_outcome, last_mode
+
+
+def _harden_hardlinked_files(venv_path: Path) -> bool:
+    """Remove write bits on any regular file under ``venv_path`` with ``st_nlink > 1``."""
+
+    saw_hardlinks = False
+    for entry in iter_tree_entries(venv_path):
+        st = entry.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            saw_hardlinks = True
+            if st.st_mode & 0o222:
+                os.chmod(entry, stat.S_IMODE(st.st_mode) & ~0o222)
+    return saw_hardlinks
+
 
 __all__ = [
     "CHILD_MODULE",
@@ -65,10 +155,12 @@ __all__ = [
     "EnvironmentBuilder",
     "ExecutionSealV3",
     "ExecutionSealV4",
+    "LinkMode",
     "LocalEnvBackend",
     "MaterializationRequest",
     "SharedRuntimePin",
     "SharedRuntimeRecord",
+    "UvLinkMode",
     "UvSyncBuilder",
     "ensure_shared_runtime",
     "find_site_packages",
@@ -86,6 +178,7 @@ def write_execution_seal(
     root: DistributionPin,
     runtime: SharedRuntimePin | None = None,
     shared_runtime_dir: Path | None = None,
+    allow_readonly_hardlinks: bool = False,
 ) -> Path:
     """Inventory an installation for verification when it is prepared.
 
@@ -108,6 +201,7 @@ def write_execution_seal(
         env_root,
         runtime=runtime,
         resolved_runtime_interpreter=resolved_interpreter,
+        allow_readonly_hardlinks=allow_readonly_hardlinks,
     )
     files = tuple(
         SealFileEntry(path=rel, sha256=file_sha256(env_root / rel)) for rel in observed_files
@@ -150,6 +244,7 @@ def verify_execution_seal(
     expected_lock_sha256: str | None = None,
     shared_runtime_dir: Path | None = None,
     interpreter_path: Path | None = None,
+    allow_readonly_hardlinks: bool = False,
 ) -> ExecutionSealV3 | ExecutionSealV4:
     """Verify ``execution-seal.json`` (v3 or v4), including any pinned shared runtime."""
 
@@ -196,6 +291,7 @@ def verify_execution_seal(
         env_root,
         runtime=runtime_pin,
         resolved_runtime_interpreter=resolved_interpreter,
+        allow_readonly_hardlinks=allow_readonly_hardlinks,
     )
     if observed_files != [item.path for item in seal.files] or observed_links != {
         item.path: item.target for item in seal.links
@@ -440,15 +536,29 @@ class UvSyncBuilder:
         *,
         python_executable: str | None = None,
         shared_runtime_dir: Path | None = None,
+        retain_dependency_wheels: bool = False,
+        link_mode: LinkMode = "clone",
     ) -> None:
+        if link_mode not in _VALID_LINK_MODES:
+            raise ValueError(
+                f"link_mode must be one of {sorted(_VALID_LINK_MODES)}, got {link_mode!r}"
+            )
         self._uv = uv_executable
         self._python = python_executable
         self._shared_runtime_dir = shared_runtime_dir
+        self._retain_dependency_wheels = retain_dependency_wheels
+        self._link_mode: LinkMode = link_mode
 
     # -- argument construction (pure, and therefore testable) ---------------
 
     @staticmethod
-    def sync_argv(uv: str, interpreter: Path, requirements: Path) -> list[str]:
+    def sync_argv(
+        uv: str,
+        interpreter: Path,
+        requirements: Path,
+        *,
+        link_mode: UvLinkMode = "clone",
+    ) -> list[str]:
         return [
             uv,
             "pip",
@@ -457,19 +567,25 @@ class UvSyncBuilder:
             "--no-index",
             "--no-config",
             "--link-mode",
-            "copy",
+            link_mode,
             "--python",
             str(interpreter),
             str(requirements),
         ]
 
     @staticmethod
-    def install_root_argv(uv: str, interpreter: Path, artifact: Path) -> list[str]:
+    def install_root_argv(
+        uv: str,
+        interpreter: Path,
+        artifact: Path,
+        *,
+        link_mode: UvLinkMode = "clone",
+    ) -> list[str]:
         """Install the fetched root artifact and nothing else.
 
         ``--no-deps`` because the closure is already installed and pinned;
         ``--no-index`` because this install must not be able to reach a registry
-        at all — the bytes on disk have already been hash-checked against the
+        at all - the bytes on disk have already been hash-checked against the
         accepted pin, and anything an index could contribute here would be
         unpinned by construction.
         """
@@ -482,7 +598,7 @@ class UvSyncBuilder:
             "--no-index",
             "--no-config",
             "--link-mode",
-            "copy",
+            link_mode,
             "--python",
             str(interpreter),
             str(artifact),
@@ -532,7 +648,9 @@ class UvSyncBuilder:
         artifact.parent.mkdir(parents=True, exist_ok=True)
         artifact.write_bytes(request.fetcher.fetch_url(pin.url, pin.sha256, pin.name))
 
-        pinned_requirements: list[str] = []
+        deps_dir = target / "dependencies"
+        sync_requirements_lines: list[str] = []
+        retained_requirements_lines: list[str] = []
         for dependency in request.resolved.distributions:
             if (
                 dependency.kind != "wheel"
@@ -544,59 +662,91 @@ class UvSyncBuilder:
                     "local execution requires exact dependency wheels",
                     package=dependency.name,
                 )
-            destination = target / "dependencies" / dependency.filename
+            destination = deps_dir / dependency.filename
             destination.parent.mkdir(exist_ok=True)
             destination.write_bytes(request.fetcher.fetch(dependency))
-            pinned_requirements.append(
+            sync_line = (
                 f"{dependency.name} @ {destination.resolve().as_uri()} "
                 f"--hash={dependency.artifact_id}"
             )
-        requirements.write_text("\n".join(pinned_requirements) + "\n", encoding="utf-8")
+            sync_requirements_lines.append(sync_line)
+            if self._retain_dependency_wheels:
+                retained_requirements_lines.append(sync_line)
+            else:
+                retained_requirements_lines.append(
+                    f"{dependency.name}=={dependency.version} --hash={dependency.artifact_id}"
+                )
 
-        created = run_with_budget(
-            [
-                executable,
-                "venv",
-                "--no-config",
-                *(["--python", self._python] if self._python is not None else []),
-                str(target / ".venv"),
-            ],
-            stdin_bytes=b"",
-            budgets=budgets,
-            env=env,
-        )
-        if created.returncode != 0:
-            raise refuse(
-                RefusalCode.ENVIRONMENT_DIVERGENCE,
-                "could not create the isolated environment",
-                returncode=created.returncode,
-                stderr=created.stderr.decode("utf-8", "replace")[-2000:],
+        if self._retain_dependency_wheels:
+            sync_requirements = requirements
+            requirements.write_text("\n".join(retained_requirements_lines) + "\n", encoding="utf-8")
+        else:
+            sync_requirements = target / ".sync-requirements.txt"
+            sync_requirements.write_text(
+                "\n".join(sync_requirements_lines) + "\n", encoding="utf-8"
             )
+            requirements.write_text("\n".join(retained_requirements_lines) + "\n", encoding="utf-8")
 
-        synced = run_with_budget(
-            self.sync_argv(
+        candidates = _link_mode_candidates(self._link_mode)
+        used_modes: set[UvLinkMode] = set()
+        try:
+            created = run_with_budget(
+                [
+                    executable,
+                    "venv",
+                    "--no-config",
+                    *(["--python", self._python] if self._python is not None else []),
+                    str(target / ".venv"),
+                ],
+                stdin_bytes=b"",
+                budgets=budgets,
+                env=env,
+            )
+            if created.returncode != 0:
+                raise refuse(
+                    RefusalCode.ENVIRONMENT_DIVERGENCE,
+                    "could not create the isolated environment",
+                    returncode=created.returncode,
+                    stderr=created.stderr.decode("utf-8", "replace")[-2000:],
+                )
+
+            synced, sync_mode = _run_with_link_mode_fallback(
+                candidates,
+                lambda mode: self.sync_argv(
+                    executable,
+                    self.interpreter(target),
+                    sync_requirements,
+                    link_mode=mode,
+                ),
+                budgets=budgets,
+                env=env,
+            )
+            used_modes.add(sync_mode)
+            if synced.returncode != 0:
+                raise refuse(
+                    RefusalCode.ARTIFACT_HASH_MISMATCH,
+                    "uv pip sync --require-hashes refused the exported requirements",
+                    returncode=synced.returncode,
+                    stderr=synced.stderr.decode("utf-8", "replace")[-2000:],
+                )
+        finally:
+            if not self._retain_dependency_wheels:
+                sync_requirements.unlink(missing_ok=True)
+                if deps_dir.exists():
+                    shutil.rmtree(deps_dir)
+
+        installed, install_mode = _run_with_link_mode_fallback(
+            candidates,
+            lambda mode: self.install_root_argv(
                 executable,
                 self.interpreter(target),
-                requirements,
+                artifact,
+                link_mode=mode,
             ),
-            stdin_bytes=b"",
             budgets=budgets,
             env=env,
         )
-        if synced.returncode != 0:
-            raise refuse(
-                RefusalCode.ARTIFACT_HASH_MISMATCH,
-                "uv pip sync --require-hashes refused the exported requirements",
-                returncode=synced.returncode,
-                stderr=synced.stderr.decode("utf-8", "replace")[-2000:],
-            )
-
-        installed = run_with_budget(
-            self.install_root_argv(executable, self.interpreter(target), artifact),
-            stdin_bytes=b"",
-            budgets=budgets,
-            env=env,
-        )
+        used_modes.add(install_mode)
         if installed.returncode != 0:
             raise refuse(
                 RefusalCode.ENVIRONMENT_DIVERGENCE,
@@ -605,6 +755,12 @@ class UvSyncBuilder:
                 artifact=pin.filename,
                 stderr=installed.stderr.decode("utf-8", "replace")[-2000:],
             )
+
+        allow_readonly_hardlinks = (
+            _harden_hardlinked_files(target / ".venv")
+            if self._link_mode in ("auto", "hardlink")
+            else False
+        )
 
         # Nothing seals unchecked.
         verify_environment(target, request.resolved, root=pin)
@@ -657,6 +813,7 @@ class UvSyncBuilder:
             root=pin,
             runtime=runtime_pin,
             shared_runtime_dir=shared_runtime_dir,
+            allow_readonly_hardlinks=allow_readonly_hardlinks,
         )
 
     def interpreter(self, env_path: Path) -> Path:

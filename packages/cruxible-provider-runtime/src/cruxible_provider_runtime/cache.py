@@ -93,9 +93,11 @@ class MaterializationCache:
         root: Path,
         *,
         shared_runtime_dir: Path | None = None,
+        allow_readonly_hardlinks: bool = True,
     ) -> None:
         self._root = root
         self._shared_runtime_dir = shared_runtime_dir
+        self._allow_readonly_hardlinks = allow_readonly_hardlinks
 
     @property
     def root(self) -> Path:
@@ -180,6 +182,7 @@ class MaterializationCache:
             verify_execution_seal_links_and_runtime(
                 path,
                 shared_runtime_dir=self._shared_runtime_dir,
+                allow_readonly_hardlinks=self._allow_readonly_hardlinks,
                 code=RefusalCode.CACHE_INTEGRITY,
             )
         return path
