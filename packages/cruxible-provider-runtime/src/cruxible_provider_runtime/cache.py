@@ -17,7 +17,6 @@ import errno
 import hashlib
 import json
 import os
-import shutil
 import stat
 import tempfile
 from collections.abc import Callable, Iterator
@@ -26,13 +25,26 @@ from pathlib import Path
 from typing import Any
 
 from .canonical import SHA256_RE
-from .errors import RefusalCode, refuse
+from .errors import RefusalCode, RefusalError, refuse
 from .runtime_store import (
     EXECUTION_SEAL_FILENAME,
+    atomic_replace_dir,
     ensure_private_dir,
     file_sha256,
+    read_regular_single_link_file,
+    rmtree_readonly,
     verify_execution_seal_links_and_runtime,
 )
+
+_NON_CORRUPTION_REASONS = frozenset({"unsupported_seal_format", "missing_shared_runtime_dir"})
+
+
+def _is_non_corruption_refusal(exc: RefusalError) -> bool:
+    return (
+        exc.code is RefusalCode.CACHE_PERMISSIONS
+        or exc.refusal.detail.get("reason") in _NON_CORRUPTION_REASONS
+    )
+
 
 __all__ = ["SEAL_FILENAME", "MaterializationCache", "tree_digest"]
 
@@ -93,7 +105,7 @@ class MaterializationCache:
         root: Path,
         *,
         shared_runtime_dir: Path | None = None,
-        allow_readonly_hardlinks: bool = True,
+        allow_readonly_hardlinks: bool = False,
     ) -> None:
         self._root = root
         self._shared_runtime_dir = shared_runtime_dir
@@ -134,31 +146,35 @@ class MaterializationCache:
             json.dumps(seal, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
 
-    def verify(self, materialization_digest: str) -> Path:
-        """Re-verify a sealed tree, refusing on any discrepancy."""
-
-        path = self.path_for(materialization_digest)
+    def _verify_dir(self, path: Path, materialization_digest: str) -> Path:
         seal_path = path / SEAL_FILENAME
-        if not seal_path.is_file():
-            raise refuse(
-                RefusalCode.CACHE_INTEGRITY,
-                f"cache entry {path} carries no seal",
-                digest=materialization_digest,
-            )
+        raw = read_regular_single_link_file(
+            seal_path,
+            code=RefusalCode.CACHE_INTEGRITY,
+            label="cache seal",
+            missing_message=f"cache entry {path} carries no seal",
+        )
         try:
-            seal = json.loads(seal_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
+            seal = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
             raise refuse(
                 RefusalCode.CACHE_INTEGRITY,
                 f"cache entry {path} carries an unreadable seal",
                 digest=materialization_digest,
             ) from exc
+        if not isinstance(seal, dict):
+            raise refuse(
+                RefusalCode.CACHE_INTEGRITY,
+                f"cache entry {path} carries an unreadable seal",
+                digest=materialization_digest,
+            )
         if seal.get("seal_version") != SEAL_VERSION:
             raise refuse(
                 RefusalCode.CACHE_INTEGRITY,
                 f"cache entry {path} carries an unknown seal version",
                 digest=materialization_digest,
                 seal_version=seal.get("seal_version"),
+                reason="unsupported_seal_format",
             )
         if seal.get("materialization_digest") != materialization_digest:
             raise refuse(
@@ -181,11 +197,17 @@ class MaterializationCache:
         if exec_seal.exists() or exec_seal.is_symlink():
             verify_execution_seal_links_and_runtime(
                 path,
+                expected_materialization_digest=materialization_digest,
                 shared_runtime_dir=self._shared_runtime_dir,
                 allow_readonly_hardlinks=self._allow_readonly_hardlinks,
                 code=RefusalCode.CACHE_INTEGRITY,
             )
         return path
+
+    def verify(self, materialization_digest: str) -> Path:
+        """Re-verify a sealed tree, refusing on any discrepancy."""
+
+        return self._verify_dir(self.path_for(materialization_digest), materialization_digest)
 
     # -- locking -----------------------------------------------------------
 
@@ -215,31 +237,46 @@ class MaterializationCache:
 
         self.ensure_root()
         path = self.path_for(materialization_digest)
-        if path.exists():
+        if path.exists() or path.is_symlink():
             try:
                 return self.verify(materialization_digest)
+            except RefusalError as exc:
+                if _is_non_corruption_refusal(exc):
+                    raise
+                # Verification failure on corrupted entry triggers rebuild; it
+                # never falls back to the unverified tree.
             except Exception:
-                # Verification failure refuses the entry and rebuilds; it never
-                # falls back to the unverified tree.
                 pass
         with self._digest_lock(materialization_digest):
-            if path.exists():
+            needs_replace = False
+            if path.exists() or path.is_symlink():
                 try:
                     return self.verify(materialization_digest)
+                except RefusalError as exc:
+                    if _is_non_corruption_refusal(exc):
+                        raise
+                    needs_replace = True
                 except Exception:
-                    shutil.rmtree(path, ignore_errors=True)
+                    needs_replace = True
+            # Stage, seal, and verify the replacement BEFORE removing or
+            # replacing an existing entry so a failed (e.g. offline) rebuild
+            # never destroys what was already on disk.
             staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=str(self._root)))
             try:
                 os.chmod(staging, 0o700)
                 builder(staging)
                 self._write_seal(staging, materialization_digest)
-                try:
-                    os.rename(staging, path)
-                except OSError as exc:
-                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                        raise
-                    shutil.rmtree(staging, ignore_errors=True)
+                self._verify_dir(staging, materialization_digest)
+                if needs_replace:
+                    atomic_replace_dir(staging, path, parent=self._root)
+                else:
+                    try:
+                        os.rename(staging, path)
+                    except OSError as exc:
+                        if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                            raise
+                        rmtree_readonly(staging)
             except Exception:
-                shutil.rmtree(staging, ignore_errors=True)
+                rmtree_readonly(staging)
                 raise
         return self.verify(materialization_digest)

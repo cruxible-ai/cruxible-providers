@@ -45,6 +45,7 @@ from .runtime_store import (
     EXECUTION_SEAL_FILENAME,
     SEAL_TAG_V3,
     SEAL_TAG_V4,
+    ExecutionSealV2,
     ExecutionSealV3,
     ExecutionSealV4,
     SealFileEntry,
@@ -58,6 +59,7 @@ from .runtime_store import (
     resolve_sealed_runtime_root,
     scan_environment_tree,
     verify_shared_runtime_dir,
+    verify_v2_seal_entries,
 )
 
 UvLinkMode = Literal["clone", "hardlink", "copy"]
@@ -153,6 +155,7 @@ __all__ = [
     "ContainerBackend",
     "ContainerDriver",
     "EnvironmentBuilder",
+    "ExecutionSealV2",
     "ExecutionSealV3",
     "ExecutionSealV4",
     "LinkMode",
@@ -245,8 +248,8 @@ def verify_execution_seal(
     shared_runtime_dir: Path | None = None,
     interpreter_path: Path | None = None,
     allow_readonly_hardlinks: bool = False,
-) -> ExecutionSealV3 | ExecutionSealV4:
-    """Verify ``execution-seal.json`` (v3 or v4), including any pinned shared runtime."""
+) -> ExecutionSealV2 | ExecutionSealV3 | ExecutionSealV4:
+    """Verify ``execution-seal.json`` (v2, v3, or v4), including any pinned shared runtime."""
 
     try:
         env_root = env_path.resolve(strict=True)
@@ -293,32 +296,52 @@ def verify_execution_seal(
         resolved_runtime_interpreter=resolved_interpreter,
         allow_readonly_hardlinks=allow_readonly_hardlinks,
     )
-    if observed_files != [item.path for item in seal.files] or observed_links != {
-        item.path: item.target for item in seal.links
-    }:
-        raise refuse(
-            RefusalCode.ENVIRONMENT_DIVERGENCE,
-            "installation inventory coverage differs from environment",
-            env_path=str(env_root),
-        )
-
     declared_files = {item.path: item.sha256 for item in seal.files}
-    if declared_files.get("uv.lock") != seal.lock_sha256:
-        raise refuse(
-            RefusalCode.ENVIRONMENT_DIVERGENCE,
-            "uv.lock digest does not match execution seal",
-            env_path=str(env_root),
+    if isinstance(seal, ExecutionSealV2):
+        verify_v2_seal_entries(
+            env_root,
+            seal,
+            set(observed_files),
+            observed_links,
+            check_digests=True,
+            code=RefusalCode.ENVIRONMENT_DIVERGENCE,
         )
-    for item in seal.files:
-        actual_sha = file_sha256(env_root / item.path)
-        if actual_sha != item.sha256:
+        lock_file = env_root / "uv.lock"
+        if (
+            not lock_file.is_file()
+            or lock_file.is_symlink()
+            or (file_sha256(lock_file) != seal.lock_sha256)
+        ):
             raise refuse(
                 RefusalCode.ENVIRONMENT_DIVERGENCE,
-                "installation file digest does not reproduce",
-                path=item.path,
-                expected=item.sha256,
-                actual=actual_sha,
+                "uv.lock digest does not match execution seal",
+                env_path=str(env_root),
             )
+    else:
+        if observed_files != [item.path for item in seal.files] or observed_links != {
+            item.path: item.target for item in seal.links
+        }:
+            raise refuse(
+                RefusalCode.ENVIRONMENT_DIVERGENCE,
+                "installation inventory coverage differs from environment",
+                env_path=str(env_root),
+            )
+        if declared_files.get("uv.lock") != seal.lock_sha256:
+            raise refuse(
+                RefusalCode.ENVIRONMENT_DIVERGENCE,
+                "uv.lock digest does not match execution seal",
+                env_path=str(env_root),
+            )
+        for item in seal.files:
+            actual_sha = file_sha256(env_root / item.path)
+            if actual_sha != item.sha256:
+                raise refuse(
+                    RefusalCode.ENVIRONMENT_DIVERGENCE,
+                    "installation file digest does not reproduce",
+                    path=item.path,
+                    expected=item.sha256,
+                    actual=actual_sha,
+                )
 
     if installed_distributions(find_site_packages(env_root)) != seal.installed_distributions:
         raise refuse(

@@ -17,6 +17,7 @@ SHA-256 digests and read-only modes for the interpreter and every pinned
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -25,6 +26,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -40,21 +42,28 @@ from .errors import RefusalCode, RefusalError, refuse
 __all__ = [
     "CACHE_SEAL_FILENAME",
     "EXECUTION_SEAL_FILENAME",
+    "RUNTIME_DIR_MODE",
     "RUNTIME_DOMAIN_TAG",
+    "RUNTIME_INTERPRETER_MODE",
+    "RUNTIME_LIBRARY_MODE",
+    "SEAL_TAG_V2",
     "SEAL_TAG_V3",
     "SEAL_TAG_V4",
     "ExecutionSeal",
+    "ExecutionSealV2",
     "ExecutionSealV3",
     "ExecutionSealV4",
     "SealFileEntry",
     "SealLinkEntry",
     "SharedRuntimePin",
     "SharedRuntimeRecord",
+    "atomic_replace_dir",
     "collect_runtime_inventory",
     "compute_runtime_digest",
     "ensure_private_dir",
     "ensure_shared_runtime",
     "file_sha256",
+    "read_regular_single_link_file",
     "rmtree_readonly",
     "verify_execution_seal_links_and_runtime",
     "verify_shared_runtime_dir",
@@ -62,12 +71,145 @@ __all__ = [
 
 CACHE_SEAL_FILENAME = ".cruxible-seal.json"
 EXECUTION_SEAL_FILENAME = "execution-seal.json"
+SEAL_TAG_V2: Literal["cruxible.provider.seal.v2"] = "cruxible.provider.seal.v2"
 SEAL_TAG_V3: Literal["cruxible.provider.seal.v3"] = "cruxible.provider.seal.v3"
 SEAL_TAG_V4: Literal["cruxible.provider.seal.v4"] = "cruxible.provider.seal.v4"
 RUNTIME_DOMAIN_TAG = "cruxible.provider.runtime.v1"
 
+RUNTIME_DIR_MODE = 0o500
+RUNTIME_INTERPRETER_MODE = 0o500
+RUNTIME_LIBRARY_MODE = 0o400
+
+_DARWIN_RENAME_SWAP = 0x00000002
+_LINUX_AT_FDCWD = -100
+_LINUX_RENAME_EXCHANGE = 2
+
 _MAX_SYMLINK_DEPTH = 40
 _SHARED_LIBPYTHON_RE = re.compile(r"^libpython[^/]*(?:\.dylib(?:\.[0-9]+)*|\.so(?:\.[0-9]+)*)$")
+
+
+def read_regular_single_link_file(
+    path: Path,
+    *,
+    code: RefusalCode,
+    label: str,
+    missing_message: str | None = None,
+) -> bytes:
+    """Open ``path`` with ``O_NOFOLLOW`` and confirm it is a regular, singly-linked file."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise refuse(
+                code,
+                f"{label} at {path} must not be a symlink",
+                path=str(path),
+            ) from exc
+        if exc.errno == errno.ENOENT and missing_message is not None:
+            raise refuse(code, missing_message, path=str(path)) from exc
+        raise refuse(
+            code,
+            f"{label} at {path} is absent or unreadable",
+            path=str(path),
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise refuse(
+                code,
+                f"{label} at {path} is not a regular file",
+                path=str(path),
+            )
+        if st.st_nlink != 1:
+            raise refuse(
+                code,
+                f"{label} at {path} must not share hard links",
+                path=str(path),
+                nlink=st.st_nlink,
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _try_exchange_dirs(staging: Path, target: Path) -> bool:
+    """Atomically swap ``staging`` and ``target`` directories when the OS supports it."""
+
+    src = os.fsencode(staging)
+    dst = os.fsencode(target)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return False
+    platform_name: str = sys.platform
+    if platform_name == "darwin":
+        fn = getattr(libc, "renamex_np", None)
+        if fn is None:
+            return False
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        return bool(fn(src, dst, ctypes.c_uint(_DARWIN_RENAME_SWAP)) == 0)
+    if platform_name.startswith("linux"):
+        fn = getattr(libc, "renameat2", None)
+        if fn is None:
+            return False
+        fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        fn.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        return bool(
+            fn(
+                ctypes.c_int(_LINUX_AT_FDCWD),
+                src,
+                ctypes.c_int(_LINUX_AT_FDCWD),
+                dst,
+                ctypes.c_uint(_LINUX_RENAME_EXCHANGE),
+            )
+            == 0
+        )
+    return False
+
+
+def atomic_replace_dir(staging: Path, target: Path, *, parent: Path) -> None:
+    """Publish already-verified ``staging`` at ``target`` without losing ``target`` on error.
+
+    When ``target`` does not exist, performs ``os.rename(staging, target)``.
+    When ``target`` already exists, prefers an atomic kernel directory swap
+    (``renamex_np(RENAME_SWAP)`` on macOS, ``renameat2(RENAME_EXCHANGE)`` on
+    Linux) so concurrent readers never observe an absent ``target``, falling
+    back to a sibling backup rename with rollback when exchange is unsupported.
+    """
+
+    if not target.exists() and not target.is_symlink():
+        os.rename(staging, target)
+        return
+    if _try_exchange_dirs(staging, target):
+        rmtree_readonly(staging)
+        return
+    backup = Path(tempfile.mkdtemp(prefix=".replacing-", dir=str(parent)))
+    backup.rmdir()
+    os.rename(target, backup)
+    try:
+        os.rename(staging, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.rename(backup, target)
+        raise
+    rmtree_readonly(backup)
 
 
 def file_sha256(path: Path) -> str:
@@ -312,6 +454,28 @@ class SharedRuntimePin(SharedRuntimeRecord):
         return _validate_relative_link_target(value)
 
 
+class ExecutionSealV2(BaseModel):
+    """Frozen legacy v2 execution seal (file commitments without separate links list)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tag: Literal["cruxible.provider.seal.v2"]
+    materialization_digest: str
+    lock_sha256: str
+    installed_distributions: dict[str, str]
+    files: tuple[SealFileEntry, ...]
+
+    @field_validator("materialization_digest", "lock_sha256")
+    @classmethod
+    def _digest(cls, value: str) -> str:
+        return _validate_sha256(value)
+
+    @model_validator(mode="after")
+    def _inventory(self) -> ExecutionSealV2:
+        _check_sorted_unique_files(self.files)
+        return self
+
+
 class ExecutionSealV3(BaseModel):
     """Self-contained installation inventory (no external symlinks)."""
 
@@ -365,7 +529,9 @@ class ExecutionSealV4(BaseModel):
         return self
 
 
-ExecutionSeal = Annotated[ExecutionSealV3 | ExecutionSealV4, Field(discriminator="tag")]
+ExecutionSeal = Annotated[
+    ExecutionSealV2 | ExecutionSealV3 | ExecutionSealV4, Field(discriminator="tag")
+]
 
 
 @dataclass(frozen=True)
@@ -618,17 +784,20 @@ def verify_shared_runtime_dir(
     runtime_root: Path,
     expected: SharedRuntimeRecord,
     *,
-    shared_runtime_dir: Path | None = None,
+    shared_runtime_dir: Path | None,
     check_dirname: bool = True,
     code: RefusalCode = RefusalCode.ENVIRONMENT_DIVERGENCE,
 ) -> Path:
     """Verify a content-addressed read-only Python runtime directory against ``expected``."""
 
-    if shared_runtime_dir is not None:
-        ensure_private_dir(shared_runtime_dir, label="shared runtime root")
-        trusted_parent = shared_runtime_dir.resolve(strict=True)
-    else:
-        trusted_parent = None
+    if shared_runtime_dir is None:
+        raise refuse(
+            code,
+            "v4 shared runtime verification requires an explicit trusted shared_runtime_dir",
+            reason="missing_shared_runtime_dir",
+        )
+    ensure_private_dir(shared_runtime_dir, label="shared runtime root")
+    trusted_parent = shared_runtime_dir.resolve(strict=True)
 
     if runtime_root.is_symlink() or not runtime_root.is_dir():
         raise refuse(
@@ -645,7 +814,7 @@ def verify_shared_runtime_dir(
             runtime_root=str(resolved_root),
             expected_dirname=expected.dirname,
         )
-    if trusted_parent is not None and resolved_root.parent != trusted_parent:
+    if resolved_root.parent != trusted_parent:
         raise refuse(
             code,
             "shared runtime directory lies outside the configured shared runtime root",
@@ -685,7 +854,16 @@ def verify_shared_runtime_dir(
     observed_links: dict[str, str] = {}
     observed_dirs: dict[str, os.stat_result] = {}
 
-    for entry in iter_tree_entries(resolved_root):
+    try:
+        entries = list(iter_tree_entries(resolved_root))
+    except OSError as exc:
+        raise refuse(
+            code,
+            f"shared runtime directory {resolved_root} is not readable or traversable",
+            runtime_root=str(resolved_root),
+        ) from exc
+
+    for entry in entries:
         rel = entry.relative_to(resolved_root).as_posix()
         st = entry.lstat()
         if stat.S_ISLNK(st.st_mode):
@@ -724,7 +902,14 @@ def verify_shared_runtime_dir(
     # Check content digests before mode bits so byte tampering is always
     # reported clearly even if write bits were left set after modification.
     for item in expected.files:
-        actual_sha = file_sha256(resolved_root / item.path)
+        try:
+            actual_sha = file_sha256(resolved_root / item.path)
+        except OSError as exc:
+            raise refuse(
+                code,
+                f"shared runtime file {item.path} is unreadable",
+                path=item.path,
+            ) from exc
         if actual_sha != item.sha256:
             raise refuse(
                 code,
@@ -735,35 +920,43 @@ def verify_shared_runtime_dir(
             )
 
     for rel, st in observed_files.items():
-        if st.st_mode & 0o222:
+        actual_mode = stat.S_IMODE(st.st_mode)
+        if rel == expected.interpreter:
+            if actual_mode != RUNTIME_INTERPRETER_MODE:
+                raise refuse(
+                    code,
+                    "shared runtime interpreter mode must be 0o500 (read-only executable)",
+                    path=rel,
+                    expected_mode=oct(RUNTIME_INTERPRETER_MODE),
+                    mode=oct(actual_mode),
+                )
+        elif actual_mode != RUNTIME_LIBRARY_MODE:
             raise refuse(
                 code,
-                "shared runtime file must be read-only",
+                "shared runtime library mode must be 0o400 (read-only non-executable)",
                 path=rel,
-                mode=oct(stat.S_IMODE(st.st_mode)),
-            )
-        if st.st_mode & 0o077:
-            raise refuse(
-                code,
-                "shared runtime file permissions are too broad",
-                path=rel,
-                mode=oct(stat.S_IMODE(st.st_mode)),
+                expected_mode=oct(RUNTIME_LIBRARY_MODE),
+                mode=oct(actual_mode),
             )
 
-    if root_stat.st_mode & 0o222 or root_stat.st_mode & 0o077:
+    root_mode = stat.S_IMODE(root_stat.st_mode)
+    if root_mode != RUNTIME_DIR_MODE:
         raise refuse(
             code,
-            "shared runtime directory must be read-only and single-user",
+            "shared runtime directory mode must be 0o500 (read-only single-user)",
             runtime_root=str(resolved_root),
-            mode=oct(stat.S_IMODE(root_stat.st_mode)),
+            expected_mode=oct(RUNTIME_DIR_MODE),
+            mode=oct(root_mode),
         )
     for rel, st in observed_dirs.items():
-        if st.st_mode & 0o222 or st.st_mode & 0o077:
+        dir_mode = stat.S_IMODE(st.st_mode)
+        if dir_mode != RUNTIME_DIR_MODE:
             raise refuse(
                 code,
-                "shared runtime subdirectory must be read-only and single-user",
+                "shared runtime subdirectory mode must be 0o500 (read-only single-user)",
                 path=rel,
-                mode=oct(stat.S_IMODE(st.st_mode)),
+                expected_mode=oct(RUNTIME_DIR_MODE),
+                mode=oct(dir_mode),
             )
 
     return resolved_root
@@ -810,17 +1003,25 @@ def ensure_shared_runtime(
 
     resolved_exe = executable_source.resolve(strict=True)
     with _runtime_lock(shared_runtime_dir, record.dirname):
-        if runtime_root.exists():
+        needs_replace = False
+        if runtime_root.exists() or runtime_root.is_symlink():
             try:
                 verified = verify_shared_runtime_dir(
                     runtime_root, record, shared_runtime_dir=shared_runtime_dir
                 )
                 return verified, record
             except RefusalError:
-                if resolved_exe.is_relative_to(runtime_root.resolve()):
+                if (
+                    runtime_root.exists()
+                    and not runtime_root.is_symlink()
+                    and resolved_exe.is_relative_to(runtime_root.resolve())
+                ):
                     raise
-                rmtree_readonly(runtime_root)
+                needs_replace = True
 
+        # Stage and verify the full replacement BEFORE replacing runtime_root so
+        # failed repairs leave any existing directory untouched and concurrent
+        # readers never observe a half-removed runtime directory.
         staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=str(shared_runtime_dir)))
         try:
             os.chmod(staging, 0o700)
@@ -833,7 +1034,12 @@ def ensure_shared_runtime(
                     created_dirs.add(parent)
                     parent = parent.parent
                 shutil.copy2(spec.sources[entry.path], dest)
-                os.chmod(dest, 0o500)
+                file_mode = (
+                    RUNTIME_INTERPRETER_MODE
+                    if entry.path == record.interpreter
+                    else RUNTIME_LIBRARY_MODE
+                )
+                os.chmod(dest, file_mode)
             for link in record.links:
                 dest = staging / link.path
                 dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -843,20 +1049,23 @@ def ensure_shared_runtime(
                     parent = parent.parent
                 os.symlink(link.target, dest)
             for directory in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
-                os.chmod(directory, 0o500)
-            os.chmod(staging, 0o500)
+                os.chmod(directory, RUNTIME_DIR_MODE)
+            os.chmod(staging, RUNTIME_DIR_MODE)
             verify_shared_runtime_dir(
                 staging,
                 record,
                 shared_runtime_dir=shared_runtime_dir,
                 check_dirname=False,
             )
-            try:
-                os.rename(staging, runtime_root)
-            except OSError as exc:
-                if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                    raise
-                rmtree_readonly(staging)
+            if needs_replace:
+                atomic_replace_dir(staging, runtime_root, parent=shared_runtime_dir)
+            else:
+                try:
+                    os.rename(staging, runtime_root)
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                        raise
+                    rmtree_readonly(staging)
         except Exception:
             rmtree_readonly(staging)
             raise
@@ -871,19 +1080,13 @@ def parse_execution_seal(
     seal_path: Path,
     *,
     code: RefusalCode = RefusalCode.ENVIRONMENT_DIVERGENCE,
-) -> ExecutionSealV3 | ExecutionSealV4:
-    """Read, check canonical JSON, and validate a v3 or v4 execution seal."""
+) -> ExecutionSealV2 | ExecutionSealV3 | ExecutionSealV4:
+    """Read, check canonical JSON, and validate a v2, v3, or v4 execution seal."""
 
-    if seal_path.is_symlink() or not seal_path.is_file():
-        raise refuse(
-            code,
-            f"execution seal at {seal_path} is absent or not a regular file",
-            seal_path=str(seal_path),
-        )
+    raw = read_regular_single_link_file(seal_path, code=code, label="execution seal")
     try:
-        raw = seal_path.read_bytes()
         parsed = json.loads(raw)
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise refuse(
             code,
             f"execution seal at {seal_path} is unreadable or malformed",
@@ -897,6 +1100,8 @@ def parse_execution_seal(
         )
     tag = parsed.get("tag")
     try:
+        if tag == SEAL_TAG_V2:
+            return ExecutionSealV2.model_validate(parsed)
         if tag == SEAL_TAG_V3:
             return ExecutionSealV3.model_validate(parsed)
         if tag == SEAL_TAG_V4:
@@ -912,6 +1117,7 @@ def parse_execution_seal(
         f"execution seal at {seal_path} carries an unsupported tag {tag!r}",
         seal_path=str(seal_path),
         tag=tag,
+        reason="unsupported_seal_format",
     )
 
 
@@ -949,6 +1155,16 @@ def resolve_sealed_runtime_root(
             target=runtime.target,
         ) from exc
 
+    lexical_target = Path(os.path.normpath(os.path.join(link_path.parent, runtime.target)))
+    if lexical_target != resolved_interpreter:
+        raise refuse(
+            code,
+            "sealed runtime link must not traverse an intermediate symlink",
+            path=runtime.link_path,
+            target=runtime.target,
+            resolved=str(resolved_interpreter),
+        )
+
     interp_parts = tuple(runtime.interpreter.split("/"))
     if len(resolved_interpreter.parts) <= len(interp_parts) or (
         resolved_interpreter.parts[-len(interp_parts) :] != interp_parts
@@ -984,6 +1200,13 @@ def scan_environment_tree(
 
     for entry in iter_tree_entries(env_root):
         if entry in (seal_path, cache_seal_path):
+            meta_stat = entry.lstat()
+            if not stat.S_ISREG(meta_stat.st_mode) or meta_stat.st_nlink != 1:
+                raise refuse(
+                    code,
+                    f"seal file {entry.name} must be a singly-linked regular file",
+                    path=entry.relative_to(env_root).as_posix(),
+                )
             continue
         rel = entry.relative_to(env_root).as_posix()
         st = entry.lstat()
@@ -1051,14 +1274,57 @@ def scan_environment_tree(
     return observed_files, observed_links
 
 
+def verify_v2_seal_entries(
+    env_root: Path,
+    seal: ExecutionSealV2,
+    observed_files: set[str],
+    observed_links: dict[str, str],
+    *,
+    check_digests: bool,
+    code: RefusalCode,
+) -> None:
+    """Verify frozen legacy v2 seal entries (regular files and internal file symlinks)."""
+
+    v2_file_paths = set(observed_files)
+    for rel_link in observed_links:
+        target_path = (env_root / rel_link).resolve(strict=True)
+        if target_path.is_file():
+            v2_file_paths.add(rel_link)
+    declared = {item.path: item.sha256 for item in seal.files}
+    if not set(declared).issubset(v2_file_paths):
+        raise refuse(
+            code,
+            "legacy v2 execution seal declares absent or non-file entries",
+            env_path=str(env_root),
+        )
+    if "uv.lock" in declared and declared["uv.lock"] != seal.lock_sha256:
+        raise refuse(
+            code,
+            "uv.lock digest does not match legacy v2 execution seal",
+            env_path=str(env_root),
+        )
+    if check_digests:
+        for item in seal.files:
+            actual_sha = file_sha256(env_root / item.path)
+            if actual_sha != item.sha256:
+                raise refuse(
+                    code,
+                    "installation file digest does not reproduce",
+                    path=item.path,
+                    expected=item.sha256,
+                    actual=actual_sha,
+                )
+
+
 def verify_execution_seal_links_and_runtime(
     env_path: Path,
     *,
+    expected_materialization_digest: str | None = None,
     shared_runtime_dir: Path | None = None,
     allow_readonly_hardlinks: bool = False,
     code: RefusalCode = RefusalCode.CACHE_INTEGRITY,
-) -> ExecutionSealV3 | ExecutionSealV4:
-    """Verify symlink containment, inventory coverage, and any pinned v4 shared runtime.
+) -> ExecutionSealV2 | ExecutionSealV3 | ExecutionSealV4:
+    """Verify digest match, symlink containment, coverage, and any pinned v4 shared runtime.
 
     Intended for callers like :class:`MaterializationCache` that have already
     verified every regular file's bytes inside ``env_path`` via ``tree_digest``
@@ -1068,6 +1334,16 @@ def verify_execution_seal_links_and_runtime(
 
     env_root = env_path.resolve(strict=True)
     seal = parse_execution_seal(env_root / EXECUTION_SEAL_FILENAME, code=code)
+    if (
+        expected_materialization_digest is not None
+        and seal.materialization_digest != expected_materialization_digest
+    ):
+        raise refuse(
+            code,
+            "execution seal materialization digest differs from requested digest",
+            expected=expected_materialization_digest,
+            actual=seal.materialization_digest,
+        )
     runtime_pin: SharedRuntimePin | None = None
     resolved_interpreter: Path | None = None
     if isinstance(seal, ExecutionSealV4):
@@ -1088,6 +1364,16 @@ def verify_execution_seal_links_and_runtime(
         allow_readonly_hardlinks=allow_readonly_hardlinks,
         code=code,
     )
+    if isinstance(seal, ExecutionSealV2):
+        verify_v2_seal_entries(
+            env_root,
+            seal,
+            set(observed_files),
+            observed_links,
+            check_digests=True,
+            code=code,
+        )
+        return seal
     if observed_files != [item.path for item in seal.files] or observed_links != {
         item.path: item.target for item in seal.links
     }:

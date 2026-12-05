@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from cruxible_provider_runtime.artifact import DistributionPin
 from cruxible_provider_runtime.backends import (
+    ExecutionSealV2,
     ExecutionSealV3,
     ExecutionSealV4,
     LocalEnvBackend,
@@ -24,7 +25,7 @@ from cruxible_provider_runtime.backends import (
     verify_execution_seal,
     write_execution_seal,
 )
-from cruxible_provider_runtime.cache import MaterializationCache
+from cruxible_provider_runtime.cache import SEAL_FILENAME, MaterializationCache, tree_digest
 from cruxible_provider_runtime.canonical import canonical_json
 from cruxible_provider_runtime.digests import materialization_digest
 from cruxible_provider_runtime.errors import RefusalCode, RefusalError
@@ -35,6 +36,9 @@ from cruxible_provider_runtime.resolution import (
     ResolvedSet,
 )
 from cruxible_provider_runtime.runtime_store import (
+    RUNTIME_DIR_MODE,
+    RUNTIME_INTERPRETER_MODE,
+    RUNTIME_LIBRARY_MODE,
     collect_runtime_inventory,
     rmtree_readonly,
     verify_shared_runtime_dir,
@@ -220,25 +224,45 @@ def test_collect_and_ensure_shared_runtime_handles_linux_so_symlinks(tmp_path: P
     assert os.readlink(stored / "lib" / "libpython3.13.so") == "libpython3.13.so.1.0"
     for entry in record.files:
         mode = stat.S_IMODE((stored / entry.path).lstat().st_mode)
-        assert mode & 0o222 == 0
-        assert mode & 0o077 == 0
+        expected_mode = (
+            RUNTIME_INTERPRETER_MODE if entry.path == record.interpreter else RUNTIME_LIBRARY_MODE
+        )
+        assert mode == expected_mode
 
     verify_shared_runtime_dir(stored, record, shared_runtime_dir=runtime_dir)
 
-    # Tampering with libpython bytes fails verification even after chmod back to 0o500.
+    # Exact mode verification: non-executable interpreter (0o400) and executable lib (0o500) refuse.
+    exe_path = stored / record.interpreter
+    os.chmod(stored / "bin", 0o700)
+    os.chmod(exe_path, 0o400)
+    os.chmod(stored / "bin", RUNTIME_DIR_MODE)
+    with pytest.raises(RefusalError, match="0o500"):
+        verify_shared_runtime_dir(stored, record, shared_runtime_dir=runtime_dir)
+    os.chmod(stored / "bin", 0o700)
+    os.chmod(exe_path, RUNTIME_INTERPRETER_MODE)
+    os.chmod(stored / "bin", RUNTIME_DIR_MODE)
+
     lib_path = stored / "lib" / "libpython3.13.so.1.0"
+    os.chmod(stored / "lib", 0o700)
+    os.chmod(lib_path, 0o500)
+    os.chmod(stored / "lib", RUNTIME_DIR_MODE)
+    with pytest.raises(RefusalError, match="0o400"):
+        verify_shared_runtime_dir(stored, record, shared_runtime_dir=runtime_dir)
+
+    # Tampering with libpython bytes fails verification even after chmod back to 0o400.
     os.chmod(stored / "lib", 0o700)
     os.chmod(lib_path, 0o700)
     lib_path.write_bytes(b"tampered-libpython")
-    os.chmod(lib_path, 0o500)
-    os.chmod(stored / "lib", 0o500)
+    os.chmod(lib_path, RUNTIME_LIBRARY_MODE)
+    os.chmod(stored / "lib", RUNTIME_DIR_MODE)
     with pytest.raises(RefusalError, match="digest does not reproduce") as exc:
         verify_shared_runtime_dir(stored, record, shared_runtime_dir=runtime_dir)
     assert exc.value.code is RefusalCode.ENVIRONMENT_DIVERGENCE
 
-    # Re-calling ensure_shared_runtime heals the corrupted directory from the clean source.
+    # Re-calling ensure_shared_runtime heals the corrupted directory atomically without leftovers.
     healed, _ = ensure_shared_runtime(exe, runtime_dir)
     assert healed == stored
+    assert not any(p.name.startswith((".staging-", ".replacing-")) for p in runtime_dir.iterdir())
     verify_shared_runtime_dir(healed, record, shared_runtime_dir=runtime_dir)
     rmtree_readonly(runtime_dir)
 
@@ -318,10 +342,15 @@ def test_shared_runtime_v4_deduplicates_libpython_and_runs_provider(
     builder = UvSyncBuilder(python_executable=sys.executable)
     backend = LocalEnvBackend(cache, fetcher, builder)
 
-    digest_1 = "sha256:" + "11" * 32
-    digest_2 = "sha256:" + "22" * 32
+    # Two genuinely distinct resolutions (with sample-dep vs without sample-dep)
+    # produce distinct materialization digests while sharing one runtime dir.
+    resolved_no_deps = resolved.model_copy(update={"distributions": ()})
+    digest_1 = materialization_digest(resolved, distribution_sha256=pin.sha256)
+    digest_2 = materialization_digest(resolved_no_deps, distribution_sha256=pin.sha256)
+    assert digest_1 != digest_2
     env_1 = backend.materialize(digest_1, resolved, lock_path=lock_path, distribution=pin)
-    env_2 = backend.materialize(digest_2, resolved, lock_path=lock_path, distribution=pin)
+    env_2 = backend.materialize(digest_2, resolved_no_deps, lock_path=lock_path, distribution=pin)
+    assert env_1 != env_2
 
     raw_seal = (env_1 / "execution-seal.json").read_bytes()
     assert raw_seal == canonical_json(json.loads(raw_seal))
@@ -368,10 +397,22 @@ def test_shared_runtime_v4_deduplicates_libpython_and_runs_provider(
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == {"who": "world", "dep": "from-dep"}
 
-    # Cache verify succeeds both with and without explicit shared_runtime_dir on cache.
+    # Cache verify succeeds with explicit shared_runtime_dir and refuses when omitted
+    # without deleting the healthy v4 cache entry.
     assert cache.verify(digest_1) == env_1
     plain_cache = MaterializationCache(tmp_path / "cache")
-    assert plain_cache.verify(digest_1) == env_1
+    with pytest.raises(RefusalError, match="shared_runtime_dir") as missing_rt_exc:
+        plain_cache.verify(digest_1)
+    assert missing_rt_exc.value.code is RefusalCode.CACHE_INTEGRITY
+    assert missing_rt_exc.value.refusal.detail.get("reason") == "missing_shared_runtime_dir"
+    with pytest.raises(RefusalError, match="shared_runtime_dir"):
+        plain_cache.get_or_materialize(
+            digest_1, lambda _t: pytest.fail("must not rebuild when shared_runtime_dir is unset")
+        )
+    assert env_1.exists()
+
+    with pytest.raises(RefusalError, match="shared_runtime_dir"):
+        verify_execution_seal(env_1)
 
     # Wrong configured shared_runtime_dir is refused.
     other_rt = tmp_path / "other-runtimes"
@@ -428,7 +469,7 @@ def test_tampering_shared_runtime_fails_verify_and_triggers_rebuild(
     builder = UvSyncBuilder(python_executable=sys.executable)
     backend = LocalEnvBackend(cache, fetcher, builder)
 
-    digest = "sha256:" + "aa" * 32
+    digest = materialization_digest(resolved, distribution_sha256=pin.sha256)
     env_path = backend.materialize(digest, resolved, lock_path=lock_path, distribution=pin)
     runtime_interp = builder.interpreter(env_path).resolve(strict=True)
     runtime_root = runtime_interp.parent.parent
@@ -473,8 +514,8 @@ def test_tampering_shared_runtime_fails_verify_and_triggers_rebuild(
         cache.verify(digest)
     assert cache_mod_exc.value.code is RefusalCode.CACHE_INTEGRITY
 
-    # 4. Also verify a cache without explicit shared_runtime_dir catches the tampering.
-    with pytest.raises(RefusalError, match="digest does not reproduce"):
+    # 4. A cache without explicit shared_runtime_dir also refuses v4 verification.
+    with pytest.raises(RefusalError, match="shared_runtime_dir"):
         MaterializationCache(tmp_path / "cache").verify(digest)
 
     # 5. Re-materializing heals the tampered shared runtime and passes verify().
@@ -488,14 +529,15 @@ def test_tampering_shared_runtime_fails_verify_and_triggers_rebuild(
     ]
     if lib_files:
         lib_file = lib_files[0]
+        assert stat.S_IMODE(lib_file.lstat().st_mode) == RUNTIME_LIBRARY_MODE
         os.chmod(lib_file.parent, 0o700)
         os.chmod(lib_file, 0o700)
         with lib_file.open("r+b") as handle:
             first_byte = handle.read(1)
             handle.seek(0)
             handle.write(bytes([first_byte[0] ^ 0xFF]))
-        os.chmod(lib_file, 0o500)
-        os.chmod(lib_file.parent, 0o500)
+        os.chmod(lib_file, RUNTIME_LIBRARY_MODE)
+        os.chmod(lib_file.parent, RUNTIME_DIR_MODE)
         with pytest.raises(RefusalError, match="digest does not reproduce"):
             cache.verify(digest)
         with pytest.raises(RefusalError, match="digest does not reproduce"):
@@ -562,4 +604,195 @@ def test_arbitrary_external_and_unsafe_symlinks_remain_refused(
             shared_runtime_dir=runtime_dir,
         )
     assert exc.value.code is RefusalCode.ENVIRONMENT_DIVERGENCE
+    rmtree_readonly(runtime_dir)
+
+
+def _write_legacy_v2_entry(cache: MaterializationCache, digest: str) -> Path:
+    """Create a sealed cache entry carrying a frozen legacy v2 execution seal."""
+    cache.ensure_root()
+    entry = cache.path_for(digest)
+    (entry / ".venv" / "bin").mkdir(parents=True)
+    site_packages = entry / ".venv" / "lib" / "python3.12" / "site-packages"
+    (site_packages / "sample_provider-0.1.0.dist-info").mkdir(parents=True)
+    interp = entry / ".venv" / "bin" / "python"
+    interp.write_bytes(b"legacy-python-binary")
+    os.chmod(interp, 0o755)
+    (entry / ".venv" / "bin" / "python3").symlink_to("python")
+    lock_file = entry / "uv.lock"
+    lock_file.write_bytes(b"version = 1\n")
+    files = []
+    for path in sorted(entry.rglob("*"), key=lambda p: p.relative_to(entry).as_posix().encode()):
+        if path.is_file():
+            files.append(
+                {
+                    "path": path.relative_to(entry).as_posix(),
+                    "sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+    (entry / "execution-seal.json").write_bytes(
+        canonical_json(
+            {
+                "tag": "cruxible.provider.seal.v2",
+                "materialization_digest": digest,
+                "lock_sha256": "sha256:" + hashlib.sha256(lock_file.read_bytes()).hexdigest(),
+                "installed_distributions": {"sample-provider": "0.1.0"},
+                "files": files,
+            }
+        )
+    )
+    (entry / SEAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "seal_version": 1,
+                "materialization_digest": digest,
+                "tree_digest": tree_digest(entry),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    return entry
+
+
+def test_offline_cache_hit_preserves_and_verifies_legacy_v2_entry(tmp_path: Path) -> None:
+    digest = "sha256:" + "2a" * 32
+    cache = MaterializationCache(tmp_path / "cache")
+    entry = _write_legacy_v2_entry(cache, digest)
+
+    def offline_builder(_target: Path) -> None:
+        raise RefusalError(RefusalCode.AIR_GAPPED_CACHE_MISS, "offline")
+
+    assert cache.get_or_materialize(digest, offline_builder) == entry
+    assert entry.exists()
+    v2_seal = verify_execution_seal(
+        entry,
+        expected_materialization_digest=digest,
+        interpreter_path=entry / ".venv" / "bin" / "python",
+    )
+    assert isinstance(v2_seal, ExecutionSealV2)
+
+
+def test_unsupported_seal_tag_and_failed_offline_rebuild_preserve_existing_entry(
+    tmp_path: Path,
+) -> None:
+    digest = "sha256:" + "9f" * 32
+    cache = MaterializationCache(tmp_path / "cache")
+    entry = _write_legacy_v2_entry(cache, digest)
+
+    # Unsupported future seal tag refuses cleanly without deleting or rebuilding.
+    (entry / "execution-seal.json").write_bytes(
+        canonical_json({"tag": "cruxible.provider.seal.v99", "materialization_digest": digest})
+    )
+    (entry / SEAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "seal_version": 1,
+                "materialization_digest": digest,
+                "tree_digest": tree_digest(entry),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RefusalError, match="unsupported tag") as tag_exc:
+        cache.get_or_materialize(
+            digest, lambda _t: pytest.fail("must not rebuild unsupported seal format")
+        )
+    assert tag_exc.value.refusal.detail.get("reason") == "unsupported_seal_format"
+    assert entry.exists()
+
+    # True corruption whose offline rebuild fails leaves the existing entry on disk.
+    corrupt_digest = "sha256:" + "8e" * 32
+    corrupt_entry = _write_legacy_v2_entry(cache, corrupt_digest)
+    (corrupt_entry / ".venv" / "bin" / "python").write_bytes(b"corrupted")
+
+    def air_gapped_builder(_target: Path) -> None:
+        raise RefusalError(RefusalCode.AIR_GAPPED_CACHE_MISS, "air-gapped")
+
+    with pytest.raises(RefusalError) as offline_exc:
+        cache.get_or_materialize(corrupt_digest, air_gapped_builder)
+    assert offline_exc.value.code is RefusalCode.AIR_GAPPED_CACHE_MISS
+    assert corrupt_entry.exists()
+    assert not any(p.name.startswith((".staging-", ".replacing-")) for p in cache.root.iterdir())
+
+
+def test_cache_verify_rejects_mismatched_execution_seal_digest_and_unsafe_seal_files(
+    tmp_path: Path,
+) -> None:
+    requested = "sha256:" + "3b" * 32
+    other = "sha256:" + "4c" * 32
+    cache = MaterializationCache(tmp_path / "cache")
+    entry = _write_legacy_v2_entry(cache, requested)
+
+    # Rewrite execution-seal.json to name a different materialization_digest and re-seal cache.
+    raw = json.loads((entry / "execution-seal.json").read_text(encoding="utf-8"))
+    raw["materialization_digest"] = other
+    (entry / "execution-seal.json").write_bytes(canonical_json(raw))
+    (entry / SEAL_FILENAME).write_text(
+        json.dumps(
+            {
+                "seal_version": 1,
+                "materialization_digest": requested,
+                "tree_digest": tree_digest(entry),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RefusalError, match="differs from requested digest") as mismatch_exc:
+        cache.verify(requested)
+    assert mismatch_exc.value.code is RefusalCode.CACHE_INTEGRITY
+
+    # Restore valid entry, then test symlinked and hardlinked .cruxible-seal.json.
+    shutil.rmtree(entry)
+    entry = _write_legacy_v2_entry(cache, requested)
+    seal_file = entry / SEAL_FILENAME
+    seal_copy = tmp_path / "external-seal.json"
+    seal_copy.write_bytes(seal_file.read_bytes())
+
+    seal_file.unlink()
+    seal_file.symlink_to(seal_copy)
+    with pytest.raises(RefusalError, match="symlink"):
+        cache.verify(requested)
+    with pytest.raises(RefusalError, match="singly-linked regular file"):
+        verify_execution_seal(entry)
+
+    seal_file.unlink()
+    os.link(seal_copy, seal_file)
+    with pytest.raises(RefusalError, match="hard links"):
+        cache.verify(requested)
+    with pytest.raises(RefusalError, match="singly-linked regular file"):
+        verify_execution_seal(entry)
+
+
+def test_failed_runtime_repair_does_not_delete_existing_runtime_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exe = _make_fake_linux_runtime(tmp_path / "host-py", external_dir=tmp_path / "external")
+    runtime_dir = tmp_path / "runtimes"
+    stored, _record = ensure_shared_runtime(exe, runtime_dir)
+
+    # Corrupt a library so ensure_shared_runtime attempts repair.
+    lib_path = stored / "lib" / "libpython3.13.so.1.0"
+    os.chmod(stored / "lib", 0o700)
+    os.chmod(lib_path, 0o700)
+    lib_path.write_bytes(b"damaged")
+    os.chmod(lib_path, RUNTIME_LIBRARY_MODE)
+    os.chmod(stored / "lib", RUNTIME_DIR_MODE)
+
+    def boom(_src: object, _dst: object) -> None:
+        raise OSError("disk full during staging")
+
+    monkeypatch.setattr("cruxible_provider_runtime.runtime_store.shutil.copy2", boom)
+    with pytest.raises(OSError, match="disk full during staging"):
+        ensure_shared_runtime(exe, runtime_dir)
+
+    # Existing runtime directory remains intact and no staging leftovers remain.
+    assert stored.is_dir()
+    assert lib_path.read_bytes() == b"damaged"
+    assert not any(p.name.startswith((".staging-", ".replacing-")) for p in runtime_dir.iterdir())
     rmtree_readonly(runtime_dir)

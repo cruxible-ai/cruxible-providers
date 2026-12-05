@@ -29,6 +29,7 @@ from cruxible_provider_runtime.backends import (
 )
 from cruxible_provider_runtime.budget import ProcessOutcome
 from cruxible_provider_runtime.cache import MaterializationCache
+from cruxible_provider_runtime.digests import materialization_digest
 from cruxible_provider_runtime.errors import RefusalCode, RefusalError
 from cruxible_provider_runtime.index import ArtifactFetcher, IndexConfig, TransportResponse
 from cruxible_provider_runtime.protocol import Budgets
@@ -344,7 +345,11 @@ def test_hardlink_mode_hardens_shared_files_and_refuses_mutable_hardlinks(
     index_url, lock_path, pin, resolved, _dep_wheel = wheel_repo
     fetcher = ArtifactFetcher(IndexConfig(index_urls=(index_url,)), _FilesystemTransport())
     runtime_dir = tmp_path / "runtimes"
-    cache = MaterializationCache(tmp_path / "cache", shared_runtime_dir=runtime_dir)
+    cache = MaterializationCache(
+        tmp_path / "cache",
+        shared_runtime_dir=runtime_dir,
+        allow_readonly_hardlinks=True,
+    )
     builder = UvSyncBuilder(
         python_executable=sys.executable,
         shared_runtime_dir=runtime_dir,
@@ -352,7 +357,7 @@ def test_hardlink_mode_hardens_shared_files_and_refuses_mutable_hardlinks(
     )
     backend = LocalEnvBackend(cache, fetcher, builder)
 
-    digest = "sha256:" + "55" * 32
+    digest = materialization_digest(resolved, distribution_sha256=pin.sha256)
     env_path = backend.materialize(digest, resolved, lock_path=lock_path, distribution=pin)
     assert cache.verify(digest) == env_path
     seal = verify_execution_seal(
@@ -370,19 +375,12 @@ def test_hardlink_mode_hardens_shared_files_and_refuses_mutable_hardlinks(
         assert stat.S_IMODE(path.lstat().st_mode) & 0o222 == 0
 
     if hardlinked:
+        # Both verify_execution_seal and MaterializationCache default to strict st_nlink == 1.
         with pytest.raises(RefusalError, match="hard links"):
-            verify_execution_seal(
-                env_path,
-                shared_runtime_dir=runtime_dir,
-                allow_readonly_hardlinks=False,
-            )
-        strict_cache = MaterializationCache(
-            tmp_path / "cache",
-            shared_runtime_dir=runtime_dir,
-            allow_readonly_hardlinks=False,
-        )
+            verify_execution_seal(env_path, shared_runtime_dir=runtime_dir)
+        default_cache = MaterializationCache(tmp_path / "cache", shared_runtime_dir=runtime_dir)
         with pytest.raises(RefusalError, match="hard links") as strict_exc:
-            strict_cache.verify(digest)
+            default_cache.verify(digest)
         assert strict_exc.value.code is RefusalCode.CACHE_INTEGRITY
 
     assert isinstance(seal, ExecutionSealV4)
