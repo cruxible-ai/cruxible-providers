@@ -20,7 +20,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,6 @@ from .runtime_store import (
     EXECUTION_SEAL_FILENAME,
     atomic_replace_dir,
     ensure_private_dir,
-    file_sha256,
     read_regular_single_link_file,
     rmtree_readonly,
     verify_execution_seal_links_and_runtime,
@@ -55,11 +54,46 @@ EnvironmentBuilder = Callable[[Path], None]
 """Populates a fresh directory with a materialized environment."""
 
 
+def _hash_regular_entry(path: Path) -> tuple[str, str]:
+    """Open ``path`` non-blocking without following symlinks and hash its bytes."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise refuse(
+            RefusalCode.CACHE_INTEGRITY,
+            f"cache entry file {path} is unreadable",
+            path=str(path),
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise refuse(
+                RefusalCode.CACHE_INTEGRITY,
+                f"cache entry {path} is a special file, not a regular file",
+                path=str(path),
+            )
+        mode = "x" if st.st_mode & stat.S_IXUSR else "-"
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        return mode, digest
+    finally:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+
+
 def tree_digest(root: Path) -> str:
     """A content digest over a directory tree.
 
-    Covers every regular file's path, executable bit, and content, plus symlink
-    targets. The seal file itself is excluded, since it carries this value.
+    Covers every regular file's path, executable bit, and content (opened with
+    ``O_NOFOLLOW | O_NONBLOCK`` so FIFOs or special files refuse instead of
+    blocking), plus symlink targets. The seal file itself is excluded, since
+    it carries this value.
     """
 
     entries: list[tuple[str, str, str]] = []
@@ -67,14 +101,20 @@ def tree_digest(root: Path) -> str:
         relative = path.relative_to(root).as_posix()
         if relative == SEAL_FILENAME:
             continue
-        if path.is_symlink():
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
             entries.append((relative, "link", os.readlink(path)))
             continue
-        if path.is_dir():
+        if stat.S_ISDIR(st.st_mode):
             entries.append((relative, "dir", ""))
             continue
-        mode = "x" if path.stat().st_mode & stat.S_IXUSR else "-"
-        digest = file_sha256(path).removeprefix("sha256:")
+        if not stat.S_ISREG(st.st_mode):
+            raise refuse(
+                RefusalCode.CACHE_INTEGRITY,
+                f"cache entry {path} is a special file, not a regular file",
+                path=str(path),
+            )
+        mode, digest = _hash_regular_entry(path)
         entries.append((relative, f"file:{mode}", digest))
     hasher = hashlib.sha256()
     for relative, kind, value in entries:

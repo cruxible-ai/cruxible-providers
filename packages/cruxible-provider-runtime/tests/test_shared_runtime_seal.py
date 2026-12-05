@@ -1242,7 +1242,7 @@ def test_unsupported_loader_layouts_refuse_for_v4(
     assert exc.value.refusal.detail.get("reason") == "unsupported_runtime_layout"
 
 
-def test_uv_sync_builder_falls_back_to_v3_on_unsupported_runtime_layout(
+def test_uv_sync_builder_refuses_unsupported_runtime_layout_without_v3_downgrade(
     sample_repo: tuple[str, Path, DistributionPin, ResolvedSet, MarkerEnvironment],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1267,13 +1267,13 @@ def test_uv_sync_builder_falls_back_to_v3_on_unsupported_runtime_layout(
     backend = LocalEnvBackend(cache, fetcher, builder)
     digest = materialization_digest(resolved, distribution_sha256=pin.sha256)
 
-    env_path = backend.materialize(digest, resolved, lock_path=lock_path, distribution=pin)
-    seal = verify_execution_seal(env_path, expected_materialization_digest=digest)
-    assert isinstance(seal, ExecutionSealV3)
-    assert not builder.interpreter(env_path).is_symlink()
-    assert cache.verify(digest) == env_path
+    with pytest.raises(RefusalError, match="unsupported shared runtime layout") as layout_exc:
+        backend.materialize(digest, resolved, lock_path=lock_path, distribution=pin)
+    assert layout_exc.value.code is RefusalCode.ENVIRONMENT_DIVERGENCE
+    assert layout_exc.value.refusal.detail.get("reason") == "unsupported_runtime_layout"
+    assert not cache.path_for(digest).exists()
 
-    # Non-layout failures (e.g. bad permissions on shared_runtime_dir) must NOT fall back.
+    # Non-layout failures (e.g. bad permissions on shared_runtime_dir) also propagate.
     def refuse_perms(_exe: Path, _dir: Path) -> object:
         raise RefusalError(RefusalCode.CACHE_PERMISSIONS, "unsafe runtime dir")
 
@@ -1294,3 +1294,70 @@ def test_uv_sync_builder_falls_back_to_v3_on_unsupported_runtime_layout(
             )
         )
     assert perm_exc.value.code is RefusalCode.CACHE_PERMISSIONS
+
+
+def test_recheck2_fixes_nonexistent_parent_dotdot_v2_extra_file_fifo_and_no_non_atomic_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_runtime.runtime_store import (
+        atomic_replace_dir,
+        file_sha256,
+        verify_execution_seal_links_and_runtime,
+    )
+
+    # 1. ELF search entry traversing a nonexistent directory before '..' must refuse.
+    rt = tmp_path / "rt-dotdot"
+    (rt / "bin").mkdir(parents=True)
+    (rt / "lib").mkdir()
+    (rt / "lib" / "libpython3.13.so.1.0").write_bytes(_build_elf64(needed=("libc.so.6",)))
+    exe = rt / "bin" / "python3.13"
+    exe.write_bytes(
+        _build_elf64(
+            needed=("libpython3.13.so.1.0",),
+            runpath="$ORIGIN/nonexistent/../lib",
+        )
+    )
+    with pytest.raises(RefusalError, match="unsupported shared runtime layout"):
+        ensure_shared_runtime(exe, tmp_path / "runtimes-dotdot")
+
+    # 2. Legacy v2 seal must reject unlisted extra regular files (exact inventory equality).
+    env_v2 = tmp_path / "env-v2"
+    env_v2.mkdir()
+    (env_v2 / "uv.lock").write_bytes(b"lock")
+    (env_v2 / "extra.py").write_bytes(b"unlisted")
+    lock_sha = file_sha256(env_v2 / "uv.lock")
+    v2_seal = {
+        "tag": "cruxible.provider.seal.v2",
+        "materialization_digest": "sha256:" + "a" * 64,
+        "lock_sha256": lock_sha,
+        "installed_distributions": {"demo": "1.0.0"},
+        "files": [{"path": "uv.lock", "sha256": lock_sha}],
+    }
+    (env_v2 / "execution-seal.json").write_bytes(canonical_json(v2_seal))
+    with pytest.raises(RefusalError, match="legacy v2 execution seal inventory differs"):
+        verify_execution_seal_links_and_runtime(env_v2)
+
+    # 3. FIFO at execution-seal.json must refuse immediately without blocking tree_digest.
+    fifo_dir = tmp_path / "fifo-cache"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "execution-seal.json")
+    with pytest.raises(RefusalError, match="special file"):
+        tree_digest(fifo_dir)
+
+    # 4. atomic_replace_dir refuses when kernel directory exchange is unavailable,
+    # leaving existing target untouched.
+    parent = tmp_path / "swap-parent"
+    parent.mkdir()
+    existing = parent / "target"
+    existing.mkdir()
+    (existing / "keep.txt").write_text("original", encoding="utf-8")
+    staging = parent / ".staging-1"
+    staging.mkdir()
+    (staging / "keep.txt").write_text("new", encoding="utf-8")
+    monkeypatch.setattr(
+        "cruxible_provider_runtime.runtime_store._try_exchange_dirs", lambda _s, _t: False
+    )
+    with pytest.raises(RefusalError, match="kernel directory exchange unavailable"):
+        atomic_replace_dir(staging, existing, parent=parent)
+    assert (existing / "keep.txt").read_text(encoding="utf-8") == "original"

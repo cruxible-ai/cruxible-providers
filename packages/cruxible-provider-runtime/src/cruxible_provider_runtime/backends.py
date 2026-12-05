@@ -38,7 +38,7 @@ from .budget import ProcessOutcome, minimal_env, run_with_budget
 from .cache import MaterializationCache
 from .canonical import canonical_json
 from .digests import materialization_digest
-from .errors import RefusalCode, RefusalError, refuse
+from .errors import RefusalCode, refuse
 from .index import ArtifactFetcher
 from .protocol import Budgets
 from .resolution import ResolvedSet
@@ -807,15 +807,8 @@ class UvSyncBuilder:
         )
         runtime_pin: SharedRuntimePin | None = None
         if not executable_source.is_relative_to(resolved_target):
-            shared_result: tuple[Path, SharedRuntimeRecord] | None = None
             if shared_runtime_dir is not None:
-                try:
-                    shared_result = ensure_shared_runtime(executable_source, shared_runtime_dir)
-                except RefusalError as exc:
-                    if exc.refusal.detail.get("reason") != "unsupported_runtime_layout":
-                        raise
-            if shared_result is not None:
-                runtime_root, record = shared_result
+                runtime_root, record = ensure_shared_runtime(executable_source, shared_runtime_dir)
                 runtime_interpreter = (runtime_root / record.interpreter).resolve(strict=True)
                 relative_target = Path(
                     os.path.relpath(runtime_interpreter, interpreter.parent.resolve(strict=True))

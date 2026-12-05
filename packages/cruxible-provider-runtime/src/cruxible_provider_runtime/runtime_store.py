@@ -144,13 +144,31 @@ def _is_python_runtime_dep(name: str) -> bool:
     )
 
 
-def _normalize_rel_path(start_dir: str, rel_expr: str) -> str | None:
+def _inventory_dirs(files: set[str], links: dict[str, str]) -> set[str]:
+    """Return every directory prefix (including ``""``) present in the published runtime."""
+
+    dirs: set[str] = {""}
+    for rel in (*files, *links):
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            dirs.add("/".join(parts[:depth]))
+    return dirs
+
+
+def _normalize_rel_path(
+    start_dir: str,
+    rel_expr: str,
+    *,
+    existing_dirs: set[str] | None = None,
+) -> str | None:
     stack = [part for part in start_dir.split("/") if part]
     for part in rel_expr.split("/"):
         if part in {"", "."}:
             continue
         if part == "..":
             if not stack:
+                return None
+            if existing_dirs is not None and "/".join(stack) not in existing_dirs:
                 return None
             stack.pop()
         else:
@@ -164,7 +182,8 @@ def _resolve_in_inventory(
     files: set[str],
     links: dict[str, str],
 ) -> str | None:
-    current = _normalize_rel_path(start_dir, rel_expr)
+    dirs = _inventory_dirs(files, links)
+    current = _normalize_rel_path(start_dir, rel_expr, existing_dirs=dirs)
     if current is None or not current:
         return None
     seen: set[str] = set()
@@ -175,7 +194,7 @@ def _resolve_in_inventory(
         seen.add(current)
         hops += 1
         parent_dir = current.rsplit("/", 1)[0] if "/" in current else ""
-        next_path = _normalize_rel_path(parent_dir, links[current])
+        next_path = _normalize_rel_path(parent_dir, links[current], existing_dirs=dirs)
         if next_path is None or not next_path:
             return None
         current = next_path
@@ -587,7 +606,12 @@ def _verify_macho_deps(
                             binary=binary_rel,
                             dependency=dep,
                         )
-                    if _normalize_rel_path(base_dir, sub) is None:
+                    if (
+                        _normalize_rel_path(
+                            base_dir, sub, existing_dirs=_inventory_dirs(files, links)
+                        )
+                        is None
+                    ):
                         raise _refuse_unsupported_layout(
                             code,
                             f"{binary_rel} LC_RPATH {rpath!r} escapes the shared runtime",
@@ -671,7 +695,10 @@ def _verify_elf_deps(
                     binary=binary_rel,
                     dependency=needed,
                 )
-            if _normalize_rel_path(origin_dir, sub) is None:
+            if (
+                _normalize_rel_path(origin_dir, sub, existing_dirs=_inventory_dirs(files, links))
+                is None
+            ):
                 raise _refuse_unsupported_layout(
                     code,
                     f"{binary_rel} runpath {entry!r} escapes the shared runtime",
@@ -861,16 +888,14 @@ def atomic_replace_dir(staging: Path, target: Path, *, parent: Path) -> None:
     if _try_exchange_dirs(staging, target):
         rmtree_readonly(staging)
         return
-    backup = Path(tempfile.mkdtemp(prefix=".replacing-", dir=str(parent)))
-    backup.rmdir()
-    os.rename(target, backup)
-    try:
-        os.rename(staging, target)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.rename(backup, target)
-        raise
-    rmtree_readonly(backup)
+    raise refuse(
+        RefusalCode.CACHE_INTEGRITY,
+        f"cannot atomically replace existing directory {target}: "
+        "kernel directory exchange unavailable",
+        target=str(target),
+        parent=str(parent),
+        reason="atomic_exchange_unavailable",
+    )
 
 
 def file_sha256(path: Path) -> str:
@@ -1959,10 +1984,10 @@ def verify_v2_seal_entries(
         if target_path.is_file():
             v2_file_paths.add(rel_link)
     declared = {item.path: item.sha256 for item in seal.files}
-    if not set(declared).issubset(v2_file_paths):
+    if set(declared) != v2_file_paths:
         raise refuse(
             code,
-            "legacy v2 execution seal declares absent or non-file entries",
+            "legacy v2 execution seal inventory differs from environment",
             env_path=str(env_root),
         )
     if "uv.lock" in declared and declared["uv.lock"] != seal.lock_sha256:
