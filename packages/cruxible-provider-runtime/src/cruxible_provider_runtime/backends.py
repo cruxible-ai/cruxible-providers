@@ -21,7 +21,7 @@ against a fake driver.
 
 from __future__ import annotations
 
-import hashlib
+import os
 import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -40,70 +40,241 @@ from .errors import RefusalCode, refuse
 from .index import ArtifactFetcher
 from .protocol import Budgets
 from .resolution import ResolvedSet
+from .runtime_store import (
+    EXECUTION_SEAL_FILENAME,
+    SEAL_TAG_V3,
+    SEAL_TAG_V4,
+    ExecutionSealV3,
+    ExecutionSealV4,
+    SealFileEntry,
+    SealLinkEntry,
+    SharedRuntimePin,
+    SharedRuntimeRecord,
+    ensure_shared_runtime,
+    file_sha256,
+    parse_execution_seal,
+    resolve_sealed_runtime_root,
+    scan_environment_tree,
+    verify_shared_runtime_dir,
+)
 
 __all__ = [
     "CHILD_MODULE",
     "ContainerBackend",
     "ContainerDriver",
     "EnvironmentBuilder",
+    "ExecutionSealV3",
+    "ExecutionSealV4",
     "LocalEnvBackend",
     "MaterializationRequest",
+    "SharedRuntimePin",
+    "SharedRuntimeRecord",
     "UvSyncBuilder",
+    "ensure_shared_runtime",
     "find_site_packages",
     "installed_distributions",
     "verify_environment",
+    "verify_execution_seal",
     "write_execution_seal",
 ]
 
 
-def write_execution_seal(env_path: Path, resolved: ResolvedSet, *, root: DistributionPin) -> Path:
+def write_execution_seal(
+    env_path: Path,
+    resolved: ResolvedSet,
+    *,
+    root: DistributionPin,
+    runtime: SharedRuntimePin | None = None,
+    shared_runtime_dir: Path | None = None,
+) -> Path:
     """Inventory an installation for verification when it is prepared.
 
-    V3 commits regular files and internal links separately. Core retains the
-    successful installation check; this inventory is not a per-invocation scan.
-    The frozen V2 runtime/entrypoint closure has different verification rules.
+    V3 commits regular files and internal relative links with no external
+    symlinks. V4 additionally pins a single external symlink (``runtime``) to a
+    content-addressed read-only Python runtime directory whose interpreter and
+    ``libpython`` shared libraries are verified by exact SHA-256 digest.
     """
-    seal = env_path / "execution-seal.json"
-    files = []
-    links = []
-    for path in sorted(
-        env_path.rglob("*"), key=lambda p: p.relative_to(env_path).as_posix().encode()
-    ):
-        if path == seal or path == env_path / ".cruxible-seal.json":
-            continue
-        if not path.resolve().is_relative_to(env_path.resolve()):
-            raise refuse(
-                RefusalCode.ENVIRONMENT_DIVERGENCE, "execution seal cannot pin an external link"
-            )
-        if path.is_symlink():
-            links.append(
-                {
-                    "path": path.relative_to(env_path).as_posix(),
-                    "target": path.readlink().as_posix(),
-                }
-            )
-        elif path.is_file():
-            files.append(
-                {
-                    "path": path.relative_to(env_path).as_posix(),
-                    "sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
-                }
-            )
-    seal.write_bytes(
-        canonical_json(
-            {
-                "tag": "cruxible.provider.seal.v3",
-                "materialization_digest": materialization_digest(
-                    resolved, distribution_sha256=root.sha256
-                ),
-                "lock_sha256": "sha256:"
-                + hashlib.sha256((env_path / "uv.lock").read_bytes()).hexdigest(),
-                "installed_distributions": installed_distributions(find_site_packages(env_path)),
-                "files": files,
-                "links": links,
-            }
+    env_root = env_path.resolve(strict=True)
+    seal = env_root / EXECUTION_SEAL_FILENAME
+    resolved_interpreter: Path | None = None
+    if runtime is not None:
+        runtime_root, resolved_interpreter = resolve_sealed_runtime_root(env_root, runtime)
+        verify_shared_runtime_dir(
+            runtime_root,
+            runtime,
+            shared_runtime_dir=shared_runtime_dir,
         )
+    observed_files, observed_links = scan_environment_tree(
+        env_root,
+        runtime=runtime,
+        resolved_runtime_interpreter=resolved_interpreter,
     )
+    files = tuple(
+        SealFileEntry(path=rel, sha256=file_sha256(env_root / rel)) for rel in observed_files
+    )
+    links = tuple(
+        SealLinkEntry(path=rel, target=target)
+        for rel, target in sorted(observed_links.items(), key=lambda item: item[0].encode("utf-8"))
+    )
+    lock_sha = file_sha256(env_root / "uv.lock")
+    mat_digest = materialization_digest(resolved, distribution_sha256=root.sha256)
+    installed = installed_distributions(find_site_packages(env_root))
+    document: ExecutionSealV3 | ExecutionSealV4
+    if runtime is None:
+        document = ExecutionSealV3(
+            tag=SEAL_TAG_V3,
+            materialization_digest=mat_digest,
+            lock_sha256=lock_sha,
+            installed_distributions=installed,
+            files=files,
+            links=links,
+        )
+    else:
+        document = ExecutionSealV4(
+            tag=SEAL_TAG_V4,
+            materialization_digest=mat_digest,
+            lock_sha256=lock_sha,
+            installed_distributions=installed,
+            files=files,
+            links=links,
+            runtime=runtime,
+        )
+    seal.write_bytes(canonical_json(document.model_dump(mode="json")))
+    return seal
+
+
+def verify_execution_seal(
+    env_path: Path,
+    *,
+    expected_materialization_digest: str | None = None,
+    expected_lock_sha256: str | None = None,
+    shared_runtime_dir: Path | None = None,
+    interpreter_path: Path | None = None,
+) -> ExecutionSealV3 | ExecutionSealV4:
+    """Verify ``execution-seal.json`` (v3 or v4), including any pinned shared runtime."""
+
+    try:
+        env_root = env_path.resolve(strict=True)
+    except OSError as exc:
+        raise refuse(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            f"materialized environment {env_path} cannot be resolved",
+            env_path=str(env_path),
+        ) from exc
+
+    seal = parse_execution_seal(env_root / EXECUTION_SEAL_FILENAME)
+    if (
+        expected_materialization_digest is not None
+        and seal.materialization_digest != expected_materialization_digest
+    ):
+        raise refuse(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            "execution seal materialization digest differs from expected pin",
+            expected=expected_materialization_digest,
+            actual=seal.materialization_digest,
+        )
+    if expected_lock_sha256 is not None and seal.lock_sha256 != expected_lock_sha256:
+        raise refuse(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            "execution seal lock digest differs from expected pin",
+            expected=expected_lock_sha256,
+            actual=seal.lock_sha256,
+        )
+
+    runtime_pin: SharedRuntimePin | None = None
+    resolved_interpreter: Path | None = None
+    if isinstance(seal, ExecutionSealV4):
+        runtime_pin = seal.runtime
+        runtime_root, resolved_interpreter = resolve_sealed_runtime_root(env_root, runtime_pin)
+        verify_shared_runtime_dir(
+            runtime_root,
+            runtime_pin,
+            shared_runtime_dir=shared_runtime_dir,
+        )
+
+    observed_files, observed_links = scan_environment_tree(
+        env_root,
+        runtime=runtime_pin,
+        resolved_runtime_interpreter=resolved_interpreter,
+    )
+    if observed_files != [item.path for item in seal.files] or observed_links != {
+        item.path: item.target for item in seal.links
+    }:
+        raise refuse(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            "installation inventory coverage differs from environment",
+            env_path=str(env_root),
+        )
+
+    declared_files = {item.path: item.sha256 for item in seal.files}
+    if declared_files.get("uv.lock") != seal.lock_sha256:
+        raise refuse(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            "uv.lock digest does not match execution seal",
+            env_path=str(env_root),
+        )
+    for item in seal.files:
+        actual_sha = file_sha256(env_root / item.path)
+        if actual_sha != item.sha256:
+            raise refuse(
+                RefusalCode.ENVIRONMENT_DIVERGENCE,
+                "installation file digest does not reproduce",
+                path=item.path,
+                expected=item.sha256,
+                actual=actual_sha,
+            )
+
+    if installed_distributions(find_site_packages(env_root)) != seal.installed_distributions:
+        raise refuse(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            "installed distributions differ from execution seal",
+            env_path=str(env_root),
+        )
+
+    if interpreter_path is not None:
+        try:
+            rel_interp = interpreter_path.relative_to(env_path).as_posix()
+        except ValueError:
+            try:
+                rel_interp = (
+                    interpreter_path.parent.resolve(strict=True)
+                    .joinpath(interpreter_path.name)
+                    .relative_to(env_root)
+                    .as_posix()
+                )
+            except (OSError, ValueError) as exc:
+                raise refuse(
+                    RefusalCode.ENVIRONMENT_DIVERGENCE,
+                    "interpreter path escapes the environment",
+                    interpreter=str(interpreter_path),
+                ) from exc
+        if isinstance(seal, ExecutionSealV4):
+            if rel_interp != seal.runtime.link_path and rel_interp not in observed_links:
+                raise refuse(
+                    RefusalCode.ENVIRONMENT_DIVERGENCE,
+                    "interpreter is absent from the sealed runtime inventory",
+                    interpreter=rel_interp,
+                )
+            try:
+                if (env_root / rel_interp).resolve(strict=True) != resolved_interpreter:
+                    raise refuse(
+                        RefusalCode.ENVIRONMENT_DIVERGENCE,
+                        "interpreter does not resolve to the sealed shared runtime",
+                        interpreter=rel_interp,
+                    )
+            except OSError as exc:
+                raise refuse(
+                    RefusalCode.ENVIRONMENT_DIVERGENCE,
+                    "interpreter target is missing",
+                    interpreter=rel_interp,
+                ) from exc
+        elif rel_interp not in declared_files and rel_interp not in observed_links:
+            raise refuse(
+                RefusalCode.ENVIRONMENT_DIVERGENCE,
+                "interpreter is absent from the file inventory",
+                interpreter=rel_interp,
+            )
+
     return seal
 
 
@@ -131,6 +302,7 @@ class MaterializationRequest:
     project_dir: Path | None = None
     lock_path: Path | None = None
     distribution: DistributionPin | None = None
+    shared_runtime_dir: Path | None = None
 
 
 @runtime_checkable
@@ -262,9 +434,16 @@ class UvSyncBuilder:
     installs them with indexes disabled.
     """
 
-    def __init__(self, uv_executable: str = "uv", *, python_executable: str | None = None) -> None:
+    def __init__(
+        self,
+        uv_executable: str = "uv",
+        *,
+        python_executable: str | None = None,
+        shared_runtime_dir: Path | None = None,
+    ) -> None:
         self._uv = uv_executable
         self._python = python_executable
+        self._shared_runtime_dir = shared_runtime_dir
 
     # -- argument construction (pure, and therefore testable) ---------------
 
@@ -429,25 +608,56 @@ class UvSyncBuilder:
 
         # Nothing seals unchecked.
         verify_environment(target, request.resolved, root=pin)
-        # Core requires the interpreter itself to be inside the pinned closure.
-        # A normal venv links it to an unretained, mutable host executable.
+        # Pin the interpreter inside the sealed closure: either in a shared
+        # content-addressed read-only daemon runtime directory (seal v4) or by
+        # copying it alongside libpython inside the environment (seal v3).
         interpreter = self.interpreter(target)
         executable_source = interpreter.resolve(strict=True)
-        if not executable_source.is_relative_to(target.resolve()):
-            interpreter.unlink()
-            shutil.copy2(executable_source, interpreter)
-            # Standalone Python distributions locate libpython relative to the
-            # executable. Retain that library alongside the copied interpreter.
-            for library in (executable_source.parent.parent / "lib").glob("libpython*"):
-                if library.is_file():
-                    destination = interpreter.parent.parent / "lib" / library.name
-                    destination.parent.mkdir(exist_ok=True)
-                    shutil.copy2(library.resolve(), destination)
-        for alias in interpreter.parent.glob("python*"):
-            if alias.is_symlink() and not alias.resolve().is_relative_to(target.resolve()):
+        resolved_target = target.resolve(strict=True)
+        shared_runtime_dir = (
+            self._shared_runtime_dir
+            if self._shared_runtime_dir is not None
+            else request.shared_runtime_dir
+        )
+        runtime_pin: SharedRuntimePin | None = None
+        if not executable_source.is_relative_to(resolved_target):
+            if shared_runtime_dir is not None:
+                runtime_root, record = ensure_shared_runtime(executable_source, shared_runtime_dir)
+                runtime_interpreter = (runtime_root / record.interpreter).resolve(strict=True)
+                relative_target = Path(
+                    os.path.relpath(runtime_interpreter, interpreter.parent.resolve(strict=True))
+                ).as_posix()
+                interpreter.unlink()
+                interpreter.symlink_to(relative_target)
+                runtime_pin = record.pin_for(
+                    link_path=interpreter.relative_to(target).as_posix(),
+                    target=relative_target,
+                )
+            else:
+                interpreter.unlink()
+                shutil.copy2(executable_source, interpreter)
+                # Standalone Python distributions locate libpython relative to the
+                # executable. Retain that library alongside the copied interpreter.
+                for library in (executable_source.parent.parent / "lib").glob("libpython*"):
+                    if library.is_file():
+                        destination = interpreter.parent.parent / "lib" / library.name
+                        destination.parent.mkdir(exist_ok=True)
+                        shutil.copy2(library.resolve(), destination)
+        for alias in sorted(interpreter.parent.glob("python*")):
+            if alias == interpreter or not alias.is_symlink():
+                continue
+            if os.readlink(alias) == interpreter.name:
+                continue
+            if not alias.resolve(strict=True).is_relative_to(resolved_target):
                 alias.unlink()
                 alias.symlink_to(interpreter.name)
-        write_execution_seal(target, request.resolved, root=pin)
+        write_execution_seal(
+            target,
+            request.resolved,
+            root=pin,
+            runtime=runtime_pin,
+            shared_runtime_dir=shared_runtime_dir,
+        )
 
     def interpreter(self, env_path: Path) -> Path:
         return env_path / ".venv" / "bin" / "python"
@@ -539,6 +749,7 @@ class LocalEnvBackend:
                     project_dir=project_dir,
                     lock_path=lock_path,
                     distribution=distribution,
+                    shared_runtime_dir=self._cache.shared_runtime_dir,
                 )
             )
 

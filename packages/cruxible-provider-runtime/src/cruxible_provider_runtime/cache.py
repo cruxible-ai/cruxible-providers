@@ -27,6 +27,12 @@ from typing import Any
 
 from .canonical import SHA256_RE
 from .errors import RefusalCode, refuse
+from .runtime_store import (
+    EXECUTION_SEAL_FILENAME,
+    ensure_private_dir,
+    file_sha256,
+    verify_execution_seal_links_and_runtime,
+)
 
 __all__ = ["SEAL_FILENAME", "MaterializationCache", "tree_digest"]
 
@@ -56,7 +62,7 @@ def tree_digest(root: Path) -> str:
             entries.append((relative, "dir", ""))
             continue
         mode = "x" if path.stat().st_mode & stat.S_IXUSR else "-"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = file_sha256(path).removeprefix("sha256:")
         entries.append((relative, f"file:{mode}", digest))
     hasher = hashlib.sha256()
     for relative, kind, value in entries:
@@ -82,52 +88,29 @@ def _digest_dirname(materialization_digest: str) -> str:
 class MaterializationCache:
     """A single-user cache of materialized provider environments."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        shared_runtime_dir: Path | None = None,
+    ) -> None:
         self._root = root
+        self._shared_runtime_dir = shared_runtime_dir
 
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def shared_runtime_dir(self) -> Path | None:
+        return self._shared_runtime_dir
 
     # -- root hygiene ------------------------------------------------------
 
     def ensure_root(self) -> Path:
         """Create the cache root ``0700`` or refuse an unsafe existing one."""
 
-        if not self._root.exists():
-            # Create the chain explicitly. `mkdir(parents=True, mode=...)`
-            # applies the mode to the leaf only; intermediate directories get
-            # the process umask, which can leave a cache root reachable through
-            # a group-readable parent this class then reports as safe.
-            missing = [parent for parent in self._root.parents if not parent.exists()]
-            for parent in reversed(missing):
-                parent.mkdir(mode=0o700)
-            self._root.mkdir(mode=0o700)
-            return self._root
-        if not self._root.is_dir():
-            raise refuse(
-                RefusalCode.CACHE_PERMISSIONS,
-                f"cache root {self._root} is not a directory",
-                root=str(self._root),
-            )
-        info = self._root.stat()
-        if info.st_uid != os.getuid():
-            raise refuse(
-                RefusalCode.CACHE_PERMISSIONS,
-                f"cache root {self._root} is not owned by the current user; "
-                "no shared multi-user cache",
-                root=str(self._root),
-                owner_uid=info.st_uid,
-                current_uid=os.getuid(),
-            )
-        if info.st_mode & 0o077:
-            raise refuse(
-                RefusalCode.CACHE_PERMISSIONS,
-                f"cache root {self._root} is group- or world-accessible; 0700 is required",
-                root=str(self._root),
-                mode=oct(info.st_mode & 0o777),
-            )
-        return self._root
+        return ensure_private_dir(self._root, label="cache root")
 
     # -- paths -------------------------------------------------------------
 
@@ -191,6 +174,13 @@ class MaterializationCache:
                 digest=materialization_digest,
                 sealed=seal.get("tree_digest"),
                 actual=actual,
+            )
+        exec_seal = path / EXECUTION_SEAL_FILENAME
+        if exec_seal.exists() or exec_seal.is_symlink():
+            verify_execution_seal_links_and_runtime(
+                path,
+                shared_runtime_dir=self._shared_runtime_dir,
+                code=RefusalCode.CACHE_INTEGRITY,
             )
         return path
 
