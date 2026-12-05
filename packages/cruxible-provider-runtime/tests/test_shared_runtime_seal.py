@@ -796,3 +796,178 @@ def test_failed_runtime_repair_does_not_delete_existing_runtime_dir(
     assert lib_path.read_bytes() == b"damaged"
     assert not any(p.name.startswith((".staging-", ".replacing-")) for p in runtime_dir.iterdir())
     rmtree_readonly(runtime_dir)
+
+
+def test_second_invocation_on_same_binding_catches_shared_runtime_byte_drift(
+    sample_repo: tuple[str, Path, DistributionPin, ResolvedSet, MarkerEnvironment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revalidation checks the v4 shared runtime BEFORE the env_path fingerprint gate."""
+    from cruxible_provider_runtime.artifact import (
+        LocalEnvBackendPin,
+        ProviderArtifactPayload,
+    )
+    from cruxible_provider_runtime.binding import BindRequest, bind
+    from cruxible_provider_runtime.budget import ProcessOutcome
+    from cruxible_provider_runtime.execute import invoke
+    from cruxible_provider_runtime.manifest import load_manifest, manifest_digest
+    from cruxible_provider_runtime.operations import ProviderOperation
+    from cruxible_provider_runtime.protocol import Budgets, ResultEnvelope
+    from cruxible_provider_runtime.registry import StubRegistry
+    from cruxible_provider_runtime.resolution import environment_pin_key
+
+    index_url, lock_path, pin, resolved, marker_env = sample_repo
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(
+        "schema_version: 2\n"
+        "provider_id: sample-provider\n"
+        "distribution:\n"
+        f"  name: {ROOT_NAME}\n"
+        f"  version: '{VERSION}'\n"
+        "supported_protocol_majors: [2]\n"
+        "implementations:\n"
+        "  - entrypoint: sample_provider:greet\n"
+        "    backends: [local_env]\n"
+        "    deterministic: true\n"
+        "    declared_endpoints: []\n"
+        "    requires_extras: []\n",
+        encoding="utf-8",
+    )
+    manifest = load_manifest(manifest_path)
+    m_digest = manifest_digest(manifest)
+    lock_sha = "sha256:" + hashlib.sha256(lock_path.read_bytes()).hexdigest()
+    mat_digest = materialization_digest(resolved, distribution_sha256=pin.sha256)
+    artifact = ProviderArtifactPayload(
+        provider_id=manifest.provider_id,
+        status="accepted",
+        manifest=manifest,
+        manifest_digest=m_digest,
+        distribution=pin,
+        local_env=LocalEnvBackendPin(
+            lock_sha256=lock_sha,
+            materialization_digests={environment_pin_key(marker_env.id, ()): mat_digest},
+        ),
+    )
+    operation = ProviderOperation.model_validate(
+        {
+            "name": "sample.greet",
+            "description": "Greets caller.",
+            "source": {"path": "src/sample_provider/__init__.py"},
+            "serves": ["sample.greet"],
+            "in": "sample.greet.request@1",
+            "out": "sample.greet.result@1",
+            "effect": "pure",
+            "refusals": {},
+            "entrypoint": "sample_provider:greet",
+        }
+    )
+    registry = StubRegistry()
+    registry.register_provider(artifact, (operation,))
+
+    # Local-index lock spells wheel URLs relative to index; return our exact resolved set.
+    monkeypatch.setattr(
+        "cruxible_provider_runtime.binding.resolve",
+        lambda *_args, **_kwargs: resolved,
+    )
+
+    runtime_dir = tmp_path / "runtimes"
+    cache = MaterializationCache(tmp_path / "cache", shared_runtime_dir=runtime_dir)
+    fetcher = ArtifactFetcher(IndexConfig(index_urls=(index_url,)), _FilesystemTransport())
+    builder = UvSyncBuilder(python_executable=sys.executable)
+    backend = LocalEnvBackend(cache, fetcher, builder)
+
+    binding = bind(
+        registry,
+        BindRequest(
+            provider_id="sample-provider",
+            operation="sample.greet",
+            backend_kind="local_env",
+            manifest_path=manifest_path,
+            lock_path=lock_path,
+            marker_environment=marker_env,
+        ),
+        local_backend=backend,
+    )
+    assert binding.shared_runtime_pin is not None
+    assert binding.shared_runtime_dir == runtime_dir
+    assert binding.env_path is not None
+
+    spawn_calls: list[str] = []
+
+    def fake_invoke(
+        _self: LocalEnvBackend,
+        _env_path: Path,
+        *,
+        entrypoint: str,
+        stdin_bytes: bytes,
+        budgets: Budgets,
+        pass_fds: tuple[int, ...] = (),
+    ) -> ProcessOutcome:
+        del entrypoint, budgets, pass_fds
+        ctx = json.loads(stdin_bytes.decode("utf-8"))
+        spawn_calls.append(ctx["run_id"])
+        env_out = ResultEnvelope(
+            protocol_version="2.0",
+            run_id=ctx["run_id"],
+            status="ok",
+            output={"who": "ok"},
+        )
+        return ProcessOutcome(
+            stdout=env_out.model_dump_json().encode("utf-8"),
+            stderr=b"",
+            returncode=0,
+            duration_seconds=0.01,
+        )
+
+    monkeypatch.setattr(LocalEnvBackend, "invoke", fake_invoke)
+
+    budgets = Budgets(wall_clock_seconds=10.0, output_bytes=65536)
+    first = invoke(
+        binding,
+        registry=registry,
+        payload={"who": "alice"},
+        budgets=budgets,
+        run_id="run-1",
+        local_backend=backend,
+    )
+    assert first.status == "ok"
+    assert spawn_calls == ["run-1"]
+    # Confirm env_path fingerprint is cached in tree_watch (second call would take fast path).
+    assert str(binding.env_path) in binding.tree_watch
+
+    # Mutate shared libpython (or shared interpreter on static builds) AND restore exact mtime!
+    runtime_interp = builder.interpreter(binding.env_path).resolve(strict=True)
+    runtime_root = runtime_interp.parent.parent
+    lib_files = sorted(
+        p for p in (runtime_root / "lib").glob("libpython*") if p.is_file() and not p.is_symlink()
+    )
+    victim = lib_files[0] if lib_files else runtime_interp
+    victim_mode = RUNTIME_LIBRARY_MODE if lib_files else RUNTIME_INTERPRETER_MODE
+    orig_dir_stat = victim.parent.lstat()
+    orig_file_stat = victim.lstat()
+
+    os.chmod(victim.parent, 0o700)
+    os.chmod(victim, 0o700)
+    with victim.open("r+b") as handle:
+        b0 = handle.read(1)
+        handle.seek(0)
+        handle.write(bytes([b0[0] ^ 0xFF]))
+    os.chmod(victim, victim_mode)
+    os.utime(victim, ns=(orig_file_stat.st_atime_ns, orig_file_stat.st_mtime_ns))
+    os.chmod(victim.parent, RUNTIME_DIR_MODE)
+    os.utime(victim.parent, ns=(orig_dir_stat.st_atime_ns, orig_dir_stat.st_mtime_ns))
+
+    # Second invocation on the SAME binding MUST refuse without spawning the child.
+    with pytest.raises(RefusalError, match="digest does not reproduce") as exc:
+        invoke(
+            binding,
+            registry=registry,
+            payload={"who": "bob"},
+            budgets=budgets,
+            run_id="run-2",
+            local_backend=backend,
+        )
+    assert exc.value.code is RefusalCode.CACHE_INTEGRITY
+    assert spawn_calls == ["run-1"]
+    rmtree_readonly(runtime_dir)

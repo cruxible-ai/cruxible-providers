@@ -572,6 +572,10 @@ class UvSyncBuilder:
         self._retain_dependency_wheels = retain_dependency_wheels
         self._link_mode: LinkMode = link_mode
 
+    @property
+    def shared_runtime_dir(self) -> Path | None:
+        return self._shared_runtime_dir
+
     # -- argument construction (pure, and therefore testable) ---------------
 
     @staticmethod
@@ -910,6 +914,10 @@ class LocalEnvBackend:
         self._cache = cache
         self._fetcher = fetcher
         self._builder = builder
+
+    @property
+    def shared_runtime_dir(self) -> Path | None:
+        return self._cache.shared_runtime_dir
 
     def materialize(
         self,
