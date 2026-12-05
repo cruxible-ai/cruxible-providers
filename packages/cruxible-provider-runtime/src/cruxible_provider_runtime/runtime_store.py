@@ -26,13 +26,14 @@ import os
 import re
 import shutil
 import stat
+import struct
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -66,6 +67,7 @@ __all__ = [
     "read_regular_single_link_file",
     "rmtree_readonly",
     "verify_execution_seal_links_and_runtime",
+    "verify_runtime_loader_layout",
     "verify_shared_runtime_dir",
 ]
 
@@ -86,6 +88,665 @@ _LINUX_RENAME_EXCHANGE = 2
 
 _MAX_SYMLINK_DEPTH = 40
 _SHARED_LIBPYTHON_RE = re.compile(r"^libpython[^/]*(?:\.dylib(?:\.[0-9]+)*|\.so(?:\.[0-9]+)*)$")
+
+_MACHO_MAGIC_32_BE = 0xFEEDFACE
+_MACHO_MAGIC_32_LE = 0xCEFAEDFE
+_MACHO_MAGIC_64_BE = 0xFEEDFACF
+_MACHO_MAGIC_64_LE = 0xCFFAEDFE
+_MACHO_FAT_32_BE = 0xCAFEBABE
+_MACHO_FAT_64_BE = 0xCAFEBABF
+_MACHO_DYLIB_LOAD_CMDS = frozenset({0x0C, 0x20, 0x80000018, 0x8000001F, 0x80000023})
+_MACHO_LC_RPATH = 0x8000001C
+_MAX_MACHO_SLICES = 64
+_MAX_MACHO_CMDS = 4096
+_MAX_MACHO_CMDS_BYTES = 4 * 1024 * 1024
+
+_ELF_PT_LOAD = 1
+_ELF_PT_DYNAMIC = 2
+_ELF_SHT_STRTAB = 3
+_ELF_SHT_DYNAMIC = 6
+_ELF_DT_NULL = 0
+_ELF_DT_NEEDED = 1
+_ELF_DT_STRTAB = 5
+_ELF_DT_STRSZ = 10
+_ELF_DT_RPATH = 15
+_ELF_DT_RUNPATH = 29
+_MAX_ELF_HEADERS = 4096
+_MAX_ELF_DYNAMIC_BYTES = 4 * 1024 * 1024
+_MAX_ELF_STRTAB_BYTES = 16 * 1024 * 1024
+
+
+class _UnsupportedBinaryFormat(ValueError):
+    """Raised when a runtime binary header cannot be verified."""
+
+
+@dataclass(frozen=True)
+class _MachOSliceDeps:
+    dylibs: tuple[str, ...]
+    rpaths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ElfDynamicDeps:
+    needed: tuple[str, ...]
+    rpath: tuple[str, ...]
+    runpath: tuple[str, ...]
+    has_runpath: bool
+
+
+def _is_python_runtime_dep(name: str) -> bool:
+    basename = name.rsplit("/", 1)[-1]
+    return (
+        basename.startswith("libpython")
+        or basename in {"Python", "Python3"}
+        or "Python.framework/" in name
+        or "Python3.framework/" in name
+    )
+
+
+def _normalize_rel_path(start_dir: str, rel_expr: str) -> str | None:
+    stack = [part for part in start_dir.split("/") if part]
+    for part in rel_expr.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not stack:
+                return None
+            stack.pop()
+        else:
+            stack.append(part)
+    return "/".join(stack)
+
+
+def _resolve_in_inventory(
+    start_dir: str,
+    rel_expr: str,
+    files: set[str],
+    links: dict[str, str],
+) -> str | None:
+    current = _normalize_rel_path(start_dir, rel_expr)
+    if current is None or not current:
+        return None
+    seen: set[str] = set()
+    hops = 0
+    while current in links:
+        if current in seen or hops >= _MAX_SYMLINK_DEPTH:
+            return None
+        seen.add(current)
+        hops += 1
+        parent_dir = current.rsplit("/", 1)[0] if "/" in current else ""
+        next_path = _normalize_rel_path(parent_dir, links[current])
+        if next_path is None or not next_path:
+            return None
+        current = next_path
+    return current if current in files else None
+
+
+def _extract_cstr(buf: bytes, offset: int, limit: int) -> str:
+    if offset < 0 or offset >= limit or limit > len(buf):
+        raise _UnsupportedBinaryFormat("load command string offset out of bounds")
+    end = buf.find(b"\x00", offset, limit)
+    raw = buf[offset:limit] if end == -1 else buf[offset:end]
+    if not raw:
+        raise _UnsupportedBinaryFormat("empty dynamic library dependency string")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _UnsupportedBinaryFormat("non-UTF-8 dynamic library dependency string") from exc
+
+
+def _parse_macho_slice(handle: BinaryIO, slice_offset: int, slice_size: int) -> _MachOSliceDeps:
+    if slice_size < 28:
+        raise _UnsupportedBinaryFormat("truncated Mach-O header")
+    handle.seek(slice_offset)
+    magic_bytes = handle.read(4)
+    if len(magic_bytes) != 4:
+        raise _UnsupportedBinaryFormat("truncated Mach-O magic")
+    magic_be = struct.unpack(">I", magic_bytes)[0]
+    if magic_be == _MACHO_MAGIC_64_BE:
+        endian, header_size = ">", 32
+    elif magic_be == _MACHO_MAGIC_64_LE:
+        endian, header_size = "<", 32
+    elif magic_be == _MACHO_MAGIC_32_BE:
+        endian, header_size = ">", 28
+    elif magic_be == _MACHO_MAGIC_32_LE:
+        endian, header_size = "<", 28
+    else:
+        raise _UnsupportedBinaryFormat(f"unrecognized Mach-O magic {magic_be:#x}")
+    if slice_size < header_size:
+        raise _UnsupportedBinaryFormat("truncated Mach-O header")
+    header_rest = handle.read(header_size - 4)
+    if len(header_rest) != header_size - 4:
+        raise _UnsupportedBinaryFormat("truncated Mach-O header")
+    ncmds, sizeofcmds = struct.unpack_from(f"{endian}II", header_rest, 12)
+    if (
+        ncmds > _MAX_MACHO_CMDS
+        or sizeofcmds > _MAX_MACHO_CMDS_BYTES
+        or header_size + sizeofcmds > slice_size
+    ):
+        raise _UnsupportedBinaryFormat("Mach-O load commands exceed slice bounds")
+    cmds = handle.read(sizeofcmds)
+    if len(cmds) != sizeofcmds:
+        raise _UnsupportedBinaryFormat("truncated Mach-O load commands")
+    dylibs: list[str] = []
+    rpaths: list[str] = []
+    cursor = 0
+    for _ in range(ncmds):
+        if cursor + 8 > sizeofcmds:
+            raise _UnsupportedBinaryFormat("truncated Mach-O load command header")
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", cmds, cursor)
+        if cmdsize < 8 or cursor + cmdsize > sizeofcmds:
+            raise _UnsupportedBinaryFormat("invalid Mach-O load command size")
+        if cmd in _MACHO_DYLIB_LOAD_CMDS:
+            if cmdsize < 24:
+                raise _UnsupportedBinaryFormat("truncated Mach-O dylib load command")
+            name_offset = struct.unpack_from(f"{endian}I", cmds, cursor + 8)[0]
+            if name_offset < 24 or name_offset >= cmdsize:
+                raise _UnsupportedBinaryFormat("invalid Mach-O dylib name offset")
+            dylibs.append(_extract_cstr(cmds, cursor + name_offset, cursor + cmdsize))
+        elif cmd == _MACHO_LC_RPATH:
+            if cmdsize < 12:
+                raise _UnsupportedBinaryFormat("truncated Mach-O LC_RPATH command")
+            path_offset = struct.unpack_from(f"{endian}I", cmds, cursor + 8)[0]
+            if path_offset < 12 or path_offset >= cmdsize:
+                raise _UnsupportedBinaryFormat("invalid Mach-O LC_RPATH offset")
+            rpaths.append(_extract_cstr(cmds, cursor + path_offset, cursor + cmdsize))
+        cursor += cmdsize
+    return _MachOSliceDeps(dylibs=tuple(dylibs), rpaths=tuple(rpaths))
+
+
+def _parse_macho(handle: BinaryIO, file_size: int) -> tuple[_MachOSliceDeps, ...]:
+    handle.seek(0)
+    magic_be = struct.unpack(">I", handle.read(4))[0]
+    if magic_be in {_MACHO_FAT_32_BE, _MACHO_FAT_64_BE}:
+        if file_size < 8:
+            raise _UnsupportedBinaryFormat("truncated universal Mach-O header")
+        nfat = struct.unpack(">I", handle.read(4))[0]
+        if nfat < 1 or nfat > _MAX_MACHO_SLICES:
+            raise _UnsupportedBinaryFormat(f"invalid universal Mach-O slice count {nfat}")
+        is_fat64 = magic_be == _MACHO_FAT_64_BE
+        entry_fmt = ">IIQQII" if is_fat64 else ">IIIII"
+        entry_size = struct.calcsize(entry_fmt)
+        table_bytes = handle.read(nfat * entry_size)
+        if len(table_bytes) != nfat * entry_size:
+            raise _UnsupportedBinaryFormat("truncated universal Mach-O arch table")
+        slices: list[_MachOSliceDeps] = []
+        for idx in range(nfat):
+            fields = struct.unpack_from(entry_fmt, table_bytes, idx * entry_size)
+            offset, size = int(fields[2]), int(fields[3])
+            if offset + size > file_size:
+                raise _UnsupportedBinaryFormat("universal Mach-O slice exceeds file size")
+            slices.append(_parse_macho_slice(handle, offset, size))
+        return tuple(slices)
+    return (_parse_macho_slice(handle, 0, file_size),)
+
+
+def _read_elf_section_strtab(
+    handle: BinaryIO,
+    *,
+    file_size: int,
+    endian: str,
+    is_64: bool,
+    shoff: int,
+    shentsize: int,
+    shnum: int,
+) -> tuple[tuple[int, int] | None, bytes | None]:
+    if shoff == 0 or shnum == 0:
+        return None, None
+    min_sh_size = 64 if is_64 else 40
+    if shnum > _MAX_ELF_HEADERS or shentsize < min_sh_size or shoff + shnum * shentsize > file_size:
+        raise _UnsupportedBinaryFormat("invalid ELF section header table")
+    handle.seek(shoff)
+    sh_bytes = handle.read(shnum * shentsize)
+    if len(sh_bytes) != shnum * shentsize:
+        raise _UnsupportedBinaryFormat("truncated ELF section header table")
+    sh_fmt = f"{endian}IIQQQQII" if is_64 else f"{endian}IIIIIIII"
+    dyn_loc: tuple[int, int] | None = None
+    dyn_link: int | None = None
+    for idx in range(shnum):
+        hdr = struct.unpack_from(sh_fmt, sh_bytes, idx * shentsize)
+        sh_type, sh_offset, sh_size, sh_link = int(hdr[1]), int(hdr[4]), int(hdr[5]), int(hdr[6])
+        if sh_type == _ELF_SHT_DYNAMIC:
+            dyn_loc = (sh_offset, sh_size)
+            dyn_link = sh_link
+            break
+    if dyn_link is None or dyn_link >= shnum:
+        return dyn_loc, None
+    str_hdr = struct.unpack_from(sh_fmt, sh_bytes, dyn_link * shentsize)
+    str_type, str_off, str_sz = int(str_hdr[1]), int(str_hdr[4]), int(str_hdr[5])
+    if (
+        str_type != _ELF_SHT_STRTAB
+        or str_sz > _MAX_ELF_STRTAB_BYTES
+        or str_off + str_sz > file_size
+    ):
+        raise _UnsupportedBinaryFormat("invalid ELF dynamic string table section")
+    handle.seek(str_off)
+    return dyn_loc, handle.read(str_sz)
+
+
+def _parse_elf(handle: BinaryIO, file_size: int) -> _ElfDynamicDeps:
+    if file_size < 52:
+        raise _UnsupportedBinaryFormat("truncated ELF header")
+    handle.seek(0)
+    ident = handle.read(16)
+    ei_class, ei_data = ident[4], ident[5]
+    if ei_class == 2:
+        is_64, ehdr_size = True, 64
+    elif ei_class == 1:
+        is_64, ehdr_size = False, 52
+    else:
+        raise _UnsupportedBinaryFormat(f"unsupported ELF class {ei_class}")
+    if ei_data == 1:
+        endian = "<"
+    elif ei_data == 2:
+        endian = ">"
+    else:
+        raise _UnsupportedBinaryFormat(f"unsupported ELF endianness {ei_data}")
+    if file_size < ehdr_size:
+        raise _UnsupportedBinaryFormat("truncated ELF header")
+    rest = handle.read(ehdr_size - 16)
+    if is_64:
+        (
+            _type,
+            _mach,
+            _ver,
+            _entry,
+            phoff,
+            shoff,
+            _flags,
+            _ehsz,
+            phentsize,
+            phnum,
+            shentsize,
+            shnum,
+        ) = struct.unpack_from(f"{endian}HHIQQQIHHHHH", rest, 0)
+    else:
+        (
+            _type,
+            _mach,
+            _ver,
+            _entry,
+            phoff,
+            shoff,
+            _flags,
+            _ehsz,
+            phentsize,
+            phnum,
+            shentsize,
+            shnum,
+        ) = struct.unpack_from(f"{endian}HHIIIIIHHHHH", rest, 0)
+
+    load_segments: list[tuple[int, int, int]] = []
+    dyn_loc: tuple[int, int] | None = None
+    if phoff != 0 and phnum != 0:
+        min_ph_size = 56 if is_64 else 32
+        if (
+            phnum > _MAX_ELF_HEADERS
+            or phentsize < min_ph_size
+            or phoff + phnum * phentsize > file_size
+        ):
+            raise _UnsupportedBinaryFormat("invalid ELF program header table")
+        handle.seek(phoff)
+        ph_bytes = handle.read(phnum * phentsize)
+        for idx in range(phnum):
+            base = idx * phentsize
+            if is_64:
+                p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                    f"{endian}IIQQQQ", ph_bytes, base
+                )
+            else:
+                p_type, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+                    f"{endian}IIIII", ph_bytes, base
+                )
+            if p_type == _ELF_PT_LOAD:
+                load_segments.append((int(p_vaddr), int(p_offset), int(p_filesz)))
+            elif p_type == _ELF_PT_DYNAMIC:
+                dyn_loc = (int(p_offset), int(p_filesz))
+
+    sh_dyn_loc: tuple[int, int] | None = None
+    sh_strtab: bytes | None = None
+    if dyn_loc is None:
+        sh_dyn_loc, sh_strtab = _read_elf_section_strtab(
+            handle,
+            file_size=file_size,
+            endian=endian,
+            is_64=is_64,
+            shoff=int(shoff),
+            shentsize=int(shentsize),
+            shnum=int(shnum),
+        )
+        dyn_loc = sh_dyn_loc
+
+    if dyn_loc is None:
+        return _ElfDynamicDeps(needed=(), rpath=(), runpath=(), has_runpath=False)
+
+    dyn_off, dyn_sz = dyn_loc
+    if dyn_sz > _MAX_ELF_DYNAMIC_BYTES or dyn_off + dyn_sz > file_size:
+        raise _UnsupportedBinaryFormat("invalid ELF dynamic table bounds")
+    handle.seek(dyn_off)
+    dyn_bytes = handle.read(dyn_sz)
+    entry_fmt = f"{endian}qQ" if is_64 else f"{endian}iI"
+    entry_sz = struct.calcsize(entry_fmt)
+
+    needed_offsets: list[int] = []
+    rpath_offsets: list[int] = []
+    runpath_offsets: list[int] = []
+    strtab_vaddr: int | None = None
+    strtab_sz: int | None = None
+    for off in range(0, len(dyn_bytes) - entry_sz + 1, entry_sz):
+        d_tag, d_val = struct.unpack_from(entry_fmt, dyn_bytes, off)
+        if d_tag == _ELF_DT_NULL:
+            break
+        if d_tag == _ELF_DT_NEEDED:
+            needed_offsets.append(int(d_val))
+        elif d_tag == _ELF_DT_RPATH:
+            rpath_offsets.append(int(d_val))
+        elif d_tag == _ELF_DT_RUNPATH:
+            runpath_offsets.append(int(d_val))
+        elif d_tag == _ELF_DT_STRTAB:
+            strtab_vaddr = int(d_val)
+        elif d_tag == _ELF_DT_STRSZ:
+            strtab_sz = int(d_val)
+
+    if not needed_offsets and not rpath_offsets and not runpath_offsets:
+        return _ElfDynamicDeps(needed=(), rpath=(), runpath=(), has_runpath=False)
+
+    strtab: bytes | None = None
+    if strtab_vaddr is not None and strtab_sz is not None:
+        if strtab_sz > _MAX_ELF_STRTAB_BYTES:
+            raise _UnsupportedBinaryFormat("ELF dynamic string table too large")
+        for p_vaddr, p_offset, p_filesz in load_segments:
+            if p_vaddr <= strtab_vaddr and strtab_vaddr + strtab_sz <= p_vaddr + p_filesz:
+                file_off = p_offset + (strtab_vaddr - p_vaddr)
+                if file_off + strtab_sz <= file_size:
+                    handle.seek(file_off)
+                    strtab = handle.read(strtab_sz)
+                    break
+    if strtab is None:
+        if sh_strtab is None:
+            _, sh_strtab = _read_elf_section_strtab(
+                handle,
+                file_size=file_size,
+                endian=endian,
+                is_64=is_64,
+                shoff=int(shoff),
+                shentsize=int(shentsize),
+                shnum=int(shnum),
+            )
+        strtab = sh_strtab
+    if strtab is None:
+        raise _UnsupportedBinaryFormat("could not locate ELF dynamic string table")
+
+    def _elf_str(offset: int) -> str:
+        if offset < 0 or offset >= len(strtab):
+            raise _UnsupportedBinaryFormat("ELF string table offset out of bounds")
+        end = strtab.find(b"\x00", offset)
+        if end == -1:
+            raise _UnsupportedBinaryFormat("unterminated ELF dynamic string")
+        try:
+            return strtab[offset:end].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _UnsupportedBinaryFormat("non-UTF-8 ELF dynamic string") from exc
+
+    needed = tuple(_elf_str(off) for off in needed_offsets)
+    rpath_entries: list[str] = []
+    for off in rpath_offsets:
+        rpath_entries.extend(_elf_str(off).split(":"))
+    runpath_entries: list[str] = []
+    for off in runpath_offsets:
+        runpath_entries.extend(_elf_str(off).split(":"))
+    return _ElfDynamicDeps(
+        needed=needed,
+        rpath=tuple(rpath_entries),
+        runpath=tuple(runpath_entries),
+        has_runpath=bool(runpath_offsets),
+    )
+
+
+def _refuse_unsupported_layout(
+    code: RefusalCode, message: str, *, binary: str, dependency: str | None = None
+) -> RefusalError:
+    detail: dict[str, object] = {"reason": "unsupported_runtime_layout", "binary": binary}
+    if dependency is not None:
+        detail["dependency"] = dependency
+    return refuse(code, f"unsupported shared runtime layout: {message}", **detail)
+
+
+def _verify_macho_deps(
+    slices: tuple[_MachOSliceDeps, ...],
+    *,
+    binary_rel: str,
+    exe_dir: str,
+    files: set[str],
+    links: dict[str, str],
+    code: RefusalCode,
+) -> None:
+    loader_dir = binary_rel.rsplit("/", 1)[0] if "/" in binary_rel else ""
+    for slc in slices:
+        for dep in slc.dylibs:
+            if dep.rsplit("/", 1)[-1] == "libxcselect.dylib":
+                raise _refuse_unsupported_layout(
+                    code,
+                    f"{binary_rel} is an xcselect launcher shim rather than a direct Python binary",
+                    binary=binary_rel,
+                    dependency=dep,
+                )
+            is_py = _is_python_runtime_dep(dep)
+            is_rel_token = dep.startswith(("@executable_path/", "@loader_path/", "@rpath/"))
+            if not is_py and not is_rel_token:
+                continue
+            if dep.startswith("@executable_path/"):
+                if (
+                    _resolve_in_inventory(
+                        exe_dir, dep.removeprefix("@executable_path/"), files, links
+                    )
+                    is None
+                ):
+                    raise _refuse_unsupported_layout(
+                        code,
+                        f"{binary_rel} loads {dep!r}, which does not resolve inside the runtime",
+                        binary=binary_rel,
+                        dependency=dep,
+                    )
+            elif dep.startswith("@loader_path/"):
+                if (
+                    _resolve_in_inventory(
+                        loader_dir, dep.removeprefix("@loader_path/"), files, links
+                    )
+                    is None
+                ):
+                    raise _refuse_unsupported_layout(
+                        code,
+                        f"{binary_rel} loads {dep!r}, which does not resolve inside the runtime",
+                        binary=binary_rel,
+                        dependency=dep,
+                    )
+            elif dep.startswith("@rpath/"):
+                suffix = dep.removeprefix("@rpath/")
+                if not slc.rpaths:
+                    raise _refuse_unsupported_layout(
+                        code,
+                        f"{binary_rel} loads {dep!r} without LC_RPATH",
+                        binary=binary_rel,
+                        dependency=dep,
+                    )
+                matched = False
+                for rpath in slc.rpaths:
+                    if rpath == "@executable_path":
+                        base_dir, sub = exe_dir, ""
+                    elif rpath.startswith("@executable_path/"):
+                        base_dir, sub = exe_dir, rpath.removeprefix("@executable_path/")
+                    elif rpath == "@loader_path":
+                        base_dir, sub = loader_dir, ""
+                    elif rpath.startswith("@loader_path/"):
+                        base_dir, sub = loader_dir, rpath.removeprefix("@loader_path/")
+                    else:
+                        raise _refuse_unsupported_layout(
+                            code,
+                            f"{binary_rel} searches external LC_RPATH {rpath!r} first",
+                            binary=binary_rel,
+                            dependency=dep,
+                        )
+                    if _normalize_rel_path(base_dir, sub) is None:
+                        raise _refuse_unsupported_layout(
+                            code,
+                            f"{binary_rel} LC_RPATH {rpath!r} escapes the shared runtime",
+                            binary=binary_rel,
+                            dependency=dep,
+                        )
+                    candidate = f"{sub}/{suffix}" if sub else suffix
+                    if _resolve_in_inventory(base_dir, candidate, files, links) is not None:
+                        matched = True
+                        break
+                if not matched:
+                    raise _refuse_unsupported_layout(
+                        code,
+                        f"{binary_rel} loads {dep!r}, unresolved via LC_RPATH inside the runtime",
+                        binary=binary_rel,
+                        dependency=dep,
+                    )
+            else:
+                raise _refuse_unsupported_layout(
+                    code,
+                    f"{binary_rel} loads Python runtime {dep!r} outside the shared runtime",
+                    binary=binary_rel,
+                    dependency=dep,
+                )
+
+
+def _verify_elf_deps(
+    deps: _ElfDynamicDeps,
+    *,
+    binary_rel: str,
+    files: set[str],
+    links: dict[str, str],
+    code: RefusalCode,
+) -> None:
+    origin_dir = binary_rel.rsplit("/", 1)[0] if "/" in binary_rel else ""
+    search_paths = deps.runpath if deps.has_runpath else deps.rpath
+    for needed in deps.needed:
+        is_py = _is_python_runtime_dep(needed)
+        has_origin = "$ORIGIN" in needed or "${ORIGIN}" in needed
+        if not is_py and not has_origin:
+            continue
+        if "/" in needed:
+            if needed.startswith("$ORIGIN/"):
+                sub = needed.removeprefix("$ORIGIN/")
+            elif needed.startswith("${ORIGIN}/"):
+                sub = needed.removeprefix("${ORIGIN}/")
+            else:
+                raise _refuse_unsupported_layout(
+                    code,
+                    f"{binary_rel} loads Python runtime {needed!r} outside the shared runtime",
+                    binary=binary_rel,
+                    dependency=needed,
+                )
+            if _resolve_in_inventory(origin_dir, sub, files, links) is None:
+                raise _refuse_unsupported_layout(
+                    code,
+                    f"{binary_rel} loads {needed!r}, which does not resolve inside the runtime",
+                    binary=binary_rel,
+                    dependency=needed,
+                )
+            continue
+        if not search_paths:
+            raise _refuse_unsupported_layout(
+                code,
+                f"{binary_rel} requires {needed!r} without DT_RUNPATH or DT_RPATH",
+                binary=binary_rel,
+                dependency=needed,
+            )
+        matched = False
+        for entry in search_paths:
+            if entry in {"$ORIGIN", "${ORIGIN}"}:
+                sub = ""
+            elif entry.startswith("$ORIGIN/"):
+                sub = entry.removeprefix("$ORIGIN/")
+            elif entry.startswith("${ORIGIN}/"):
+                sub = entry.removeprefix("${ORIGIN}/")
+            else:
+                raise _refuse_unsupported_layout(
+                    code,
+                    f"{binary_rel} searches non-$ORIGIN runpath {entry!r} before shared runtime",
+                    binary=binary_rel,
+                    dependency=needed,
+                )
+            if _normalize_rel_path(origin_dir, sub) is None:
+                raise _refuse_unsupported_layout(
+                    code,
+                    f"{binary_rel} runpath {entry!r} escapes the shared runtime",
+                    binary=binary_rel,
+                    dependency=needed,
+                )
+            candidate = f"{sub}/{needed}" if sub else needed
+            if _resolve_in_inventory(origin_dir, candidate, files, links) is not None:
+                matched = True
+                break
+        if not matched:
+            raise _refuse_unsupported_layout(
+                code,
+                f"{binary_rel} requires {needed!r}, which does not resolve inside the runtime",
+                binary=binary_rel,
+                dependency=needed,
+            )
+
+
+def verify_runtime_loader_layout(
+    sources: Mapping[str, Path],
+    record: SharedRuntimeRecord,
+    *,
+    code: RefusalCode = RefusalCode.ENVIRONMENT_DIVERGENCE,
+) -> None:
+    """Confirm each Mach-O / ELF binary loads ``libpython`` strictly inside the runtime."""
+
+    files = {entry.path for entry in record.files}
+    links = {entry.path: entry.target for entry in record.links}
+    exe_dir = record.interpreter.rsplit("/", 1)[0] if "/" in record.interpreter else ""
+    macho_magics = {
+        _MACHO_MAGIC_32_BE,
+        _MACHO_MAGIC_32_LE,
+        _MACHO_MAGIC_64_BE,
+        _MACHO_MAGIC_64_LE,
+        _MACHO_FAT_32_BE,
+        _MACHO_FAT_64_BE,
+    }
+    for entry in record.files:
+        binary_path = sources[entry.path]
+        try:
+            file_size = binary_path.stat().st_size
+            with binary_path.open("rb") as handle:
+                magic = handle.read(4)
+                if len(magic) != 4:
+                    raise _UnsupportedBinaryFormat("binary is shorter than 4 bytes")
+                if magic == b"\x7fELF":
+                    elf_deps = _parse_elf(handle, file_size)
+                    _verify_elf_deps(
+                        elf_deps,
+                        binary_rel=entry.path,
+                        files=files,
+                        links=links,
+                        code=code,
+                    )
+                elif struct.unpack(">I", magic)[0] in macho_magics:
+                    slices = _parse_macho(handle, file_size)
+                    _verify_macho_deps(
+                        slices,
+                        binary_rel=entry.path,
+                        exe_dir=exe_dir,
+                        files=files,
+                        links=links,
+                        code=code,
+                    )
+                else:
+                    raise _UnsupportedBinaryFormat(f"unrecognized executable header {magic!r}")
+        except _UnsupportedBinaryFormat as exc:
+            raise _refuse_unsupported_layout(code, str(exc), binary=entry.path) from exc
+        except OSError as exc:
+            raise refuse(
+                code,
+                f"shared runtime binary {entry.path} is unreadable",
+                binary=entry.path,
+            ) from exc
 
 
 def read_regular_single_link_file(
@@ -628,6 +1289,7 @@ def collect_runtime_inventory(executable_source: Path) -> _RuntimeSpec:
         files=files,
         links=links,
     )
+    verify_runtime_loader_layout(sources, record)
     return _RuntimeSpec(record=record, sources=sources)
 
 
@@ -958,6 +1620,12 @@ def verify_shared_runtime_dir(
                 expected_mode=oct(RUNTIME_DIR_MODE),
                 mode=oct(dir_mode),
             )
+
+    verify_runtime_loader_layout(
+        {item.path: resolved_root / item.path for item in expected.files},
+        expected,
+        code=code,
+    )
 
     return resolved_root
 

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -172,17 +173,119 @@ def sample_repo(
     return _make_local_repo(tmp_path_factory.mktemp("shared-rt-repo"))
 
 
+def _build_elf64(
+    *,
+    needed: tuple[str, ...] = (),
+    runpath: str | None = None,
+    rpath: str | None = None,
+    static: bool = False,
+) -> bytes:
+    """Build a minimal, structurally valid little-endian 64-bit ELF binary."""
+    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+    if static:
+        ehdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, 0, 0, 64, 56, 0, 64, 0, 0)
+        return ehdr
+
+    strtab = bytearray(b"\x00")
+    entries: list[tuple[int, int]] = []
+
+    def add_str(value: str) -> int:
+        offset = len(strtab)
+        strtab.extend(value.encode("utf-8") + b"\x00")
+        return offset
+
+    for dep in needed:
+        entries.append((1, add_str(dep)))  # DT_NEEDED
+    if rpath is not None:
+        entries.append((15, add_str(rpath)))  # DT_RPATH
+    if runpath is not None:
+        entries.append((29, add_str(runpath)))  # DT_RUNPATH
+
+    phnum = 2
+    phoff = 64
+    dyn_off = phoff + phnum * 56
+    # +3 entries: DT_STRTAB, DT_STRSZ, DT_NULL
+    dyn_size = (len(entries) + 3) * 16
+    str_off = dyn_off + dyn_size
+    total_size = str_off + len(strtab)
+    vaddr_base = 0x400000
+
+    entries.append((5, vaddr_base + str_off))  # DT_STRTAB
+    entries.append((10, len(strtab)))  # DT_STRSZ
+    entries.append((0, 0))  # DT_NULL
+
+    ehdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, phoff, 0, 0, 64, 56, phnum, 64, 0, 0)
+    ph_load = struct.pack(
+        "<IIQQQQQQ", 1, 5, 0, vaddr_base, vaddr_base, total_size, total_size, 0x1000
+    )
+    ph_dyn = struct.pack(
+        "<IIQQQQQQ",
+        2,
+        6,
+        dyn_off,
+        vaddr_base + dyn_off,
+        vaddr_base + dyn_off,
+        dyn_size,
+        dyn_size,
+        8,
+    )
+    dyn_bytes = b"".join(struct.pack("<qQ", tag, val) for tag, val in entries)
+    return ehdr + ph_load + ph_dyn + dyn_bytes + bytes(strtab)
+
+
+def _pad8(data: bytes) -> bytes:
+    rem = len(data) % 8
+    return data if rem == 0 else data + b"\x00" * (8 - rem)
+
+
+def _build_macho64(
+    *,
+    dylibs: tuple[str, ...] = (),
+    rpaths: tuple[str, ...] = (),
+    install_name: str | None = None,
+) -> bytes:
+    """Build a minimal, structurally valid little-endian 64-bit Mach-O binary."""
+    cmds: list[bytes] = []
+    if install_name is not None:
+        raw = install_name.encode("utf-8") + b"\x00"
+        size = len(_pad8(b"\x00" * 24 + raw))
+        cmds.append(_pad8(struct.pack("<IIIIII", 0x0D, size, 24, 0, 0, 0) + raw))
+    for dep in dylibs:
+        raw = dep.encode("utf-8") + b"\x00"
+        size = len(_pad8(b"\x00" * 24 + raw))
+        cmds.append(_pad8(struct.pack("<IIIIII", 0x0C, size, 24, 0, 0, 0) + raw))
+    for rp in rpaths:
+        raw = rp.encode("utf-8") + b"\x00"
+        size = len(_pad8(b"\x00" * 12 + raw))
+        cmds.append(_pad8(struct.pack("<III", 0x8000001C, size, 12) + raw))
+    cmd_blob = b"".join(cmds)
+    header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(cmds), len(cmd_blob), 0, 0)
+    return header + cmd_blob
+
+
+def _build_macho_fat(slices: tuple[bytes, ...]) -> bytes:
+    """Wrap Mach-O slices in a minimal 32-bit universal fat Mach-O container."""
+    offset = 8 + len(slices) * 20
+    arch_entries: list[bytes] = []
+    for idx, slc in enumerate(slices):
+        arch_entries.append(struct.pack(">IIIII", 0x0100000C + idx, 0, offset, len(slc), 3))
+        offset += len(slc)
+    return struct.pack(">II", 0xCAFEBABE, len(slices)) + b"".join(arch_entries) + b"".join(slices)
+
+
 def _make_fake_linux_runtime(root: Path, *, external_dir: Path) -> Path:
-    """Create a synthetic Linux-like runtime tree with versioned .so symlinks."""
+    """Create a synthetic Linux-like runtime tree with valid ELF64 binaries and .so symlinks."""
     bin_dir = root / "bin"
     lib_dir = root / "lib"
     bin_dir.mkdir(parents=True)
     lib_dir.mkdir(parents=True)
     exe = bin_dir / "python3.13"
-    exe.write_bytes(b"\x7fELF-fake-python3.13-binary")
+    exe.write_bytes(
+        _build_elf64(needed=("libpython3.13.so.1.0", "libc.so.6"), runpath="$ORIGIN/../lib")
+    )
     os.chmod(exe, 0o755)
     real_so = lib_dir / "libpython3.13.so.1.0"
-    real_so.write_bytes(b"\x7fELF-fake-libpython-shared-object" * 256)
+    real_so.write_bytes(_build_elf64(needed=("libc.so.6", "libm.so.6")) + b"\x00" * 2048)
     (lib_dir / "libpython3.13.so").symlink_to("libpython3.13.so.1.0")
     (lib_dir / "libpython3.so").symlink_to("libpython3.13.so")
     # Static archives, gdb scripts, and broken symlinks must not be copied.
@@ -192,7 +295,7 @@ def _make_fake_linux_runtime(root: Path, *, external_dir: Path) -> Path:
     # External symlink inside lib/ must be materialized as a regular file.
     external_dir.mkdir(parents=True, exist_ok=True)
     outside_so = external_dir / "libpython-external.so"
-    outside_so.write_bytes(b"\x7fELF-external-libpython")
+    outside_so.write_bytes(_build_elf64(needed=("libc.so.6",)))
     (lib_dir / "libpython3.13.so.1").symlink_to(outside_so)
     return exe
 
@@ -971,3 +1074,223 @@ def test_second_invocation_on_same_binding_catches_shared_runtime_byte_drift(
     assert exc.value.code is RefusalCode.CACHE_INTEGRITY
     assert spawn_calls == ["run-1"]
     rmtree_readonly(runtime_dir)
+
+
+def test_macho_and_elf_supported_loader_layouts(tmp_path: Path) -> None:
+    # 1. Mach-O with @executable_path/../lib/libpython3.13.dylib and LC_ID_DYLIB on dylib.
+    m1 = tmp_path / "macho-exec"
+    (m1 / "bin").mkdir(parents=True)
+    (m1 / "lib").mkdir()
+    (m1 / "lib" / "libpython3.13.dylib").write_bytes(
+        _build_macho64(
+            dylibs=("/usr/lib/libSystem.B.dylib",),
+            install_name="/abs/host/path/lib/libpython3.13.dylib",
+        )
+    )
+    m1_exe = m1 / "bin" / "python3.13"
+    m1_exe.write_bytes(
+        _build_macho64(
+            dylibs=(
+                "@executable_path/../lib/libpython3.13.dylib",
+                "/usr/lib/libSystem.B.dylib",
+            )
+        )
+    )
+    stored, record = ensure_shared_runtime(m1_exe, tmp_path / "rt-m1")
+    verify_shared_runtime_dir(stored, record, shared_runtime_dir=tmp_path / "rt-m1")
+
+    # 2. Mach-O with @rpath/libpython3.13.dylib and LC_RPATH=@executable_path/../lib.
+    m2 = tmp_path / "macho-rpath"
+    (m2 / "bin").mkdir(parents=True)
+    (m2 / "lib").mkdir()
+    (m2 / "lib" / "libpython3.13.dylib").write_bytes(
+        _build_macho64(dylibs=("/usr/lib/libSystem.B.dylib",))
+    )
+    m2_exe = m2 / "bin" / "python3.13"
+    m2_exe.write_bytes(
+        _build_macho64(
+            dylibs=("@rpath/libpython3.13.dylib",),
+            rpaths=("@executable_path/../lib", "/opt/fallback/lib"),
+        )
+    )
+    collect_runtime_inventory(m2_exe)
+
+    # 3. Static Mach-O and static ELF (no libpython dependency at all).
+    ms = tmp_path / "macho-static" / "bin"
+    ms.mkdir(parents=True)
+    ms_exe = ms / "python3.13"
+    ms_exe.write_bytes(_build_macho64(dylibs=("/usr/lib/libSystem.B.dylib",)))
+    collect_runtime_inventory(ms_exe)
+
+    es = tmp_path / "elf-static" / "bin"
+    es.mkdir(parents=True)
+    es_exe = es / "python3.13"
+    es_exe.write_bytes(_build_elf64(static=True))
+    collect_runtime_inventory(es_exe)
+
+    # 4. ELF resolving through DT_RPATH and version symlink + ${ORIGIN}.
+    e1 = tmp_path / "elf-rpath"
+    (e1 / "bin").mkdir(parents=True)
+    (e1 / "lib").mkdir()
+    (e1 / "lib" / "libpython3.13.so.1.0").write_bytes(_build_elf64(needed=("libc.so.6",)))
+    (e1 / "lib" / "libpython3.13.so").symlink_to("libpython3.13.so.1.0")
+    e1_exe = e1 / "bin" / "python3.13"
+    e1_exe.write_bytes(_build_elf64(needed=("libpython3.13.so",), rpath="${ORIGIN}/../lib"))
+    collect_runtime_inventory(e1_exe)
+
+    # 5. ELF direct $ORIGIN path in DT_NEEDED.
+    e2_exe = e1 / "bin" / "python3.13-direct"
+    e2_exe.write_bytes(_build_elf64(needed=("$ORIGIN/../lib/libpython3.13.so.1.0",)))
+    collect_runtime_inventory(e2_exe)
+
+    # 6. Real host interpreter passes inspection.
+    collect_runtime_inventory(Path(sys.executable))
+    rmtree_readonly(tmp_path / "rt-m1")
+
+
+@pytest.mark.parametrize(
+    ("case", "exe_bytes"),
+    [
+        (
+            "macho_absolute_libpython",
+            _build_macho64(dylibs=("/usr/local/lib/libpython3.13.dylib",)),
+        ),
+        (
+            "macho_framework_python",
+            _build_macho64(dylibs=("/Library/Frameworks/Python.framework/Versions/3.13/Python",)),
+        ),
+        (
+            "macho_uninventoried_relative",
+            _build_macho64(dylibs=("@executable_path/../Python",)),
+        ),
+        (
+            "macho_rpath_missing",
+            _build_macho64(dylibs=("@rpath/libpython3.13.dylib",)),
+        ),
+        (
+            "macho_rpath_external_first",
+            _build_macho64(
+                dylibs=("@rpath/libpython3.13.dylib",),
+                rpaths=("/opt/host/lib", "@executable_path/../lib"),
+            ),
+        ),
+        (
+            "macho_rpath_escape_first",
+            _build_macho64(
+                dylibs=("@rpath/libpython3.13.dylib",),
+                rpaths=("@executable_path/../../escape", "@executable_path/../lib"),
+            ),
+        ),
+        (
+            "macho_fat_second_slice_bad",
+            _build_macho_fat(
+                (
+                    _build_macho64(dylibs=("@executable_path/../lib/libpython3.13.dylib",)),
+                    _build_macho64(dylibs=("/usr/local/lib/libpython3.13.dylib",)),
+                )
+            ),
+        ),
+        (
+            "elf_no_runpath",
+            _build_elf64(needed=("libpython3.13.so.1.0",)),
+        ),
+        (
+            "elf_host_runpath_first",
+            _build_elf64(needed=("libpython3.13.so.1.0",), runpath="/usr/lib:$ORIGIN/../lib"),
+        ),
+        (
+            "elf_empty_cwd_runpath_first",
+            _build_elf64(needed=("libpython3.13.so.1.0",), runpath=":$ORIGIN/../lib"),
+        ),
+        (
+            "elf_wrong_subdir_runpath",
+            _build_elf64(needed=("libpython3.13.so.1.0",), runpath="$ORIGIN/../lib64"),
+        ),
+        (
+            "elf_empty_runpath_overrides_rpath",
+            _build_elf64(
+                needed=("libpython3.13.so.1.0",),
+                runpath="",
+                rpath="$ORIGIN/../lib",
+            ),
+        ),
+        (
+            "elf_absolute_needed",
+            _build_elf64(needed=("/usr/lib/libpython3.13.so.1.0",)),
+        ),
+        (
+            "shell_wrapper",
+            b'#!/bin/sh\nexec /usr/bin/python3 "$@"\n',
+        ),
+    ],
+)
+def test_unsupported_loader_layouts_refuse_for_v4(
+    tmp_path: Path, case: str, exe_bytes: bytes
+) -> None:
+    root = tmp_path / case
+    (root / "bin").mkdir(parents=True)
+    (root / "lib").mkdir()
+    (root / "lib" / "libpython3.13.dylib").write_bytes(
+        _build_macho64(dylibs=("/usr/lib/libSystem.B.dylib",))
+    )
+    (root / "lib" / "libpython3.13.so.1.0").write_bytes(_build_elf64(needed=("libc.so.6",)))
+    exe = root / "bin" / "python3.13"
+    exe.write_bytes(exe_bytes)
+    with pytest.raises(RefusalError, match="unsupported shared runtime layout") as exc:
+        ensure_shared_runtime(exe, tmp_path / "runtimes")
+    assert exc.value.code is RefusalCode.ENVIRONMENT_DIVERGENCE
+    assert exc.value.refusal.detail.get("reason") == "unsupported_runtime_layout"
+
+
+def test_uv_sync_builder_falls_back_to_v3_on_unsupported_runtime_layout(
+    sample_repo: tuple[str, Path, DistributionPin, ResolvedSet, MarkerEnvironment],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    index_url, lock_path, pin, resolved, _env = sample_repo
+    fetcher = ArtifactFetcher(IndexConfig(index_urls=(index_url,)), _FilesystemTransport())
+    runtime_dir = tmp_path / "runtimes"
+
+    def refuse_unsupported(_exe: Path, _dir: Path) -> object:
+        raise RefusalError(
+            RefusalCode.ENVIRONMENT_DIVERGENCE,
+            "unsupported shared runtime layout: synthetic host framework",
+            reason="unsupported_runtime_layout",
+        )
+
+    monkeypatch.setattr(
+        "cruxible_provider_runtime.backends.ensure_shared_runtime",
+        refuse_unsupported,
+    )
+    cache = MaterializationCache(tmp_path / "cache", shared_runtime_dir=runtime_dir)
+    builder = UvSyncBuilder(python_executable=sys.executable)
+    backend = LocalEnvBackend(cache, fetcher, builder)
+    digest = materialization_digest(resolved, distribution_sha256=pin.sha256)
+
+    env_path = backend.materialize(digest, resolved, lock_path=lock_path, distribution=pin)
+    seal = verify_execution_seal(env_path, expected_materialization_digest=digest)
+    assert isinstance(seal, ExecutionSealV3)
+    assert not builder.interpreter(env_path).is_symlink()
+    assert cache.verify(digest) == env_path
+
+    # Non-layout failures (e.g. bad permissions on shared_runtime_dir) must NOT fall back.
+    def refuse_perms(_exe: Path, _dir: Path) -> object:
+        raise RefusalError(RefusalCode.CACHE_PERMISSIONS, "unsafe runtime dir")
+
+    monkeypatch.setattr(
+        "cruxible_provider_runtime.backends.ensure_shared_runtime",
+        refuse_perms,
+    )
+    target_fail = tmp_path / "fail-env"
+    target_fail.mkdir()
+    with pytest.raises(RefusalError) as perm_exc:
+        UvSyncBuilder(python_executable=sys.executable, shared_runtime_dir=runtime_dir).build(
+            MaterializationRequest(
+                target=target_fail,
+                resolved=resolved,
+                fetcher=fetcher,
+                lock_path=lock_path,
+                distribution=pin,
+            )
+        )
+    assert perm_exc.value.code is RefusalCode.CACHE_PERMISSIONS
