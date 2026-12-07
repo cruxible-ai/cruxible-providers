@@ -2,7 +2,7 @@
   "schema_version": 3,
   "manifest": {
     "path": "manifest.yaml",
-    "digest": "sha256:ab201eb344ea105e849553483801dd81c5cfc4847fbe98c08fd4ad25f6989c64"
+    "digest": "sha256:11258112d8259b42b2c2828ec19cb81812b5c85b6204ea5cb851de2d7ed0271d"
   },
   "operations": [
     {

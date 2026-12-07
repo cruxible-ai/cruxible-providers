@@ -25,7 +25,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "cruxible-provider-runtime>=0.6.0",
+  "cruxible-provider-runtime>=0.7.0",
 ]
 
 [project.optional-dependencies]
