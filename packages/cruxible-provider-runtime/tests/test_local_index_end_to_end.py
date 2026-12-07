@@ -422,10 +422,11 @@ def test_a_bind_with_a_cold_cache_seals_a_verified_tree(
         ArtifactFetcher(IndexConfig(index_urls=(local_index.index_url,)), FilesystemTransport()),
         UvSyncBuilder(),
     )
-    digest = "sha256:" + "c0" * 32
+    resolved = _resolved(local_index, linux_env)
+    digest = materialization_digest(resolved, distribution_sha256=local_index.pin().sha256)
     env_path = backend.materialize(
         digest,
-        _resolved(local_index, linux_env),
+        resolved,
         project_dir=local_index.project_dir,
         lock_path=local_index.lock_path,
         distribution=local_index.pin(),

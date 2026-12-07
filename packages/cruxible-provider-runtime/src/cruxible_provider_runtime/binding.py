@@ -54,6 +54,14 @@ from .resolution import (
     load_uv_lock,
     resolve,
 )
+from .runtime_store import (
+    EXECUTION_SEAL_FILENAME,
+    ExecutionSealV4,
+    SharedRuntimePin,
+    parse_execution_seal,
+    resolve_sealed_runtime_root,
+    verify_shared_runtime_dir,
+)
 
 __all__ = ["BindRequest", "Binding", "bind"]
 
@@ -148,6 +156,10 @@ class Binding:
     image_digest: str | None = None
     resolved: ResolvedSet | None = None
     dev_sources_permitted: bool = False
+    shared_runtime_pin: SharedRuntimePin | None = None
+    """Verified v4 shared runtime pin retained from bind time, when applicable."""
+    shared_runtime_dir: Path | None = None
+    """Trusted shared runtime store root retained from bind time, when applicable."""
 
     tree_watch: dict[str, tuple[int, float]] = field(
         default_factory=dict, repr=False, compare=False
@@ -232,6 +244,33 @@ class Binding:
                 provider_id=self.provider_id,
                 bound=self.manifest_digest,
                 recomputed=recomputed,
+            )
+        if self.shared_runtime_pin is not None:
+            if self.env_path is None:
+                raise refuse(
+                    RefusalCode.CACHE_INTEGRITY,
+                    "shared runtime pin requires a materialized environment path",
+                    provider_id=self.provider_id,
+                )
+            try:
+                env_root = self.env_path.resolve(strict=True)
+            except OSError as exc:
+                raise refuse(
+                    RefusalCode.CACHE_INTEGRITY,
+                    "the materialized environment is absent or unreadable",
+                    provider_id=self.provider_id,
+                    env_path=str(self.env_path),
+                ) from exc
+            runtime_root, _resolved_interp = resolve_sealed_runtime_root(
+                env_root,
+                self.shared_runtime_pin,
+                code=RefusalCode.CACHE_INTEGRITY,
+            )
+            verify_shared_runtime_dir(
+                runtime_root,
+                self.shared_runtime_pin,
+                shared_runtime_dir=self.shared_runtime_dir,
+                code=RefusalCode.CACHE_INTEGRITY,
             )
         if self.env_path is not None and self.sealed_tree_digest is not None:
             fingerprint = _tree_fingerprint(self.env_path)
@@ -414,6 +453,26 @@ def _bind_local(
         lock_path=request.lock_path,
         distribution=payload.distribution,
     )
+    shared_runtime_pin: SharedRuntimePin | None = None
+    shared_runtime_dir: Path | None = None
+    exec_seal_path = env_path / EXECUTION_SEAL_FILENAME
+    if exec_seal_path.exists() or exec_seal_path.is_symlink():
+        exec_seal = parse_execution_seal(exec_seal_path, code=RefusalCode.CACHE_INTEGRITY)
+        if isinstance(exec_seal, ExecutionSealV4):
+            shared_runtime_pin = exec_seal.runtime
+            shared_runtime_dir = local_backend.shared_runtime_dir
+            env_root = env_path.resolve(strict=True)
+            runtime_root, _resolved_interp = resolve_sealed_runtime_root(
+                env_root,
+                shared_runtime_pin,
+                code=RefusalCode.CACHE_INTEGRITY,
+            )
+            verify_shared_runtime_dir(
+                runtime_root,
+                shared_runtime_pin,
+                shared_runtime_dir=shared_runtime_dir,
+                code=RefusalCode.CACHE_INTEGRITY,
+            )
     return Binding(
         provider_id=request.provider_id,
         operation=identity.operation,
@@ -432,6 +491,8 @@ def _bind_local(
         env_path=env_path,
         resolved=resolved,
         dev_sources_permitted=request.allow_editable_dev_sources,
+        shared_runtime_pin=shared_runtime_pin,
+        shared_runtime_dir=shared_runtime_dir,
     )
 
 

@@ -223,3 +223,71 @@ def test_the_signature_moves_with_each_of_its_three_parts() -> None:
     assert base != operation_signature_digest(
         in_digest=IN_DIGEST, out_digest=OUT_DIGEST, effect="external_read"
     )
+
+
+def test_secret_slots_require_external_effect_and_serialize_cleanly() -> None:
+    from cruxible_provider_runtime.operations import OperationSecretSlot
+
+    # Empty secrets omitted from wire form so existing operations keep identical bytes.
+    bare = ProviderOperation.model_validate(OPERATION).wire()
+    assert "secrets" not in bare
+
+    # Pure operations may not declare secret slots.
+    with pytest.raises(ValidationError, match="pure operations may not declare secret slots"):
+        ProviderOperation.model_validate(
+            {
+                **OPERATION,
+                "effect": "pure",
+                "secrets": [{"name": "api_token", "description": "Bearer token."}],
+            }
+        )
+
+    # External operations accept sorted unique secret slots (required defaults to True).
+    ext = ProviderOperation.model_validate(
+        {
+            **OPERATION,
+            "effect": "external_read",
+            "secrets": [
+                {"name": "api_token", "description": "API bearer token."},
+                {"name": "org_key", "description": "Optional org override.", "required": False},
+            ],
+        }
+    )
+    assert ext.secrets == (
+        OperationSecretSlot(name="api_token", description="API bearer token.", required=True),
+        OperationSecretSlot(name="org_key", description="Optional org override.", required=False),
+    )
+    wire = ext.wire()
+    assert wire["secrets"] == [
+        {"name": "api_token", "description": "API bearer token.", "required": True},
+        {"name": "org_key", "description": "Optional org override.", "required": False},
+    ]
+
+    # Unsorted or duplicate secret slots refuse.
+    with pytest.raises(ValidationError, match="sorted by name and once each"):
+        ProviderOperation.model_validate(
+            {
+                **OPERATION,
+                "effect": "external_read",
+                "secrets": [
+                    {"name": "z_token", "description": "Z."},
+                    {"name": "a_token", "description": "A."},
+                ],
+            }
+        )
+    with pytest.raises(ValidationError, match="sorted by name and once each"):
+        ProviderOperation.model_validate(
+            {
+                **OPERATION,
+                "effect": "external_read",
+                "secrets": [
+                    {"name": "api_token", "description": "A."},
+                    {"name": "api_token", "description": "B."},
+                ],
+            }
+        )
+    # Invalid slot name or description refuses.
+    with pytest.raises(ValidationError, match="canonical lowercase identifier"):
+        OperationSecretSlot(name="API-TOKEN", description="Bad name.")
+    with pytest.raises(ValidationError, match="trimmed NFC text"):
+        OperationSecretSlot(name="api_token", description=" padded ")
