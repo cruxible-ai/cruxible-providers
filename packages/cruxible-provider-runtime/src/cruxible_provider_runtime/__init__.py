@@ -67,7 +67,12 @@ from .errors import (
 from .execute import InvocationOutcome, invoke
 from .index import ArtifactFetcher, IndexConfig
 from .manifest import ProviderManifest, load_manifest, manifest_digest
-from .operations import ContractRef, ProviderOperation, operation_signature_digest
+from .operations import (
+    ContractRef,
+    OperationSecretSlot,
+    ProviderOperation,
+    operation_signature_digest,
+)
 from .protocol import PROTOCOL_VERSION, Budgets, ResultEnvelope, RunContext
 from .provider_api import Provider, ProviderResult, ProviderRunContext, ProviderStatus
 from .registration import (
@@ -125,6 +130,7 @@ __all__ = [
     "MarkerEnvironment",
     "MaterializationCache",
     "MaterializationRequest",
+    "OperationSecretSlot",
     "ProcessOutcome",
     "Provider",
     "ProviderArtifactPayload",
