@@ -392,25 +392,41 @@ def _core_python() -> str:
 
 
 def test_ci_runs_the_core_parity_lane_against_a_pinned_core() -> None:
-    """The lane exists, pins core by full commit, sets the interpreter, and runs the marker."""
+    """PRs check a pinned release. Only scheduled and manual runs also check main."""
 
     import re
 
     import yaml
 
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    assert workflow["permissions"] == {"contents": "read"}
     assert re.fullmatch(r"[0-9a-f]{40}", workflow["env"]["CORE_COMMIT"])
-    steps = workflow["jobs"]["core-parity"]["steps"]
-    checkout = next(step for step in steps if step.get("with", {}).get("path") == "core")
-    assert checkout["with"] == {
-        "repository": "cruxible-ai/cruxible",
-        "ref": "${{ env.CORE_COMMIT }}",
-        "path": "core",
-    }
-    runs = "\n".join(str(step.get("run", "")) for step in steps)
-    assert "CRUXIBLE_CORE_PYTHON=" in runs and "core/packages/cruxible-client" in runs
-    assert "-m core_parity tests/test_package_registration.py" in runs
-    default = "\n".join(str(step.get("run", "")) for step in workflow["jobs"]["test"]["steps"])
+    assert workflow["on"]["schedule"] == [{"cron": "17 6 * * *"}]
+    assert "workflow_dispatch" in workflow["on"]
+    jobs = workflow["jobs"]
+    assert jobs["core-parity-main"]["if"] == (
+        "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+    )
+    for job in jobs.values():
+        for step in job["steps"]:
+            if "uses" in step:
+                assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"])
+
+    for lane, ref in (("core-parity", "${{ env.CORE_COMMIT }}"), ("core-parity-main", "main")):
+        steps = jobs[lane]["steps"]
+        checkout = next(step for step in steps if step.get("with", {}).get("path") == "core")
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert checkout["with"] == {
+            "repository": "cruxible-ai/cruxible",
+            "ref": ref,
+            "path": "core",
+            "persist-credentials": False,
+        }
+        runs = "\n".join(str(step.get("run", "")) for step in steps)
+        assert "CRUXIBLE_CORE_PYTHON=" in runs and "core/packages/cruxible-client" in runs
+        assert "-m core_parity tests/test_package_registration.py" in runs
+        assert "packages/cruxible-provider-runtime/tests/test_single_file.py" in runs
+    default = "\n".join(str(step.get("run", "")) for step in jobs["test"]["steps"])
     assert "not core_parity" in default
 
 

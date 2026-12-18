@@ -1,24 +1,25 @@
 name: ci
 
-# There is no remote yet. This file is committed anyway because the lanes it
-# names ARE the batch's acceptance surface, and a lane that exists only in a
-# reviewer's head is a lane that does not run.
-
-on:
+"on":
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
 
 env:
   UV_VERSION: "0.8.13"
-  # The core commit whose registration model the core-parity lane checks every
-  # schema-3 registration against: rc/0.5.0's head when the lane was added.
-  # The 0.5.0 release cut moves this to the core release tag's commit.
-  CORE_COMMIT: "3950f1204ecc6c70c5c26dcf9482e5d07110677f"
+  # Core v0.8.1 is the registration model checked on pushes and pull requests.
+  CORE_COMMIT: "32c3579f4e3127da22027c88b9693adb611f6c5e"
 
 jobs:
+  # Reserve the nightly run for core-parity-main.
   test:
+    if: github.event_name != 'schedule'
     name: pytest (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
@@ -26,8 +27,8 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv python install ${{ matrix.python-version }}
@@ -41,17 +42,19 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} pytest -q -m "not engine and not core_parity"
 
   core-parity:
+    if: github.event_name != 'schedule'
     name: parity with core's registration model
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check out core at the pinned commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: cruxible-ai/cruxible
           ref: ${{ env.CORE_COMMIT }}
           path: core
-      - uses: astral-sh/setup-uv@v5
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -72,12 +75,41 @@ jobs:
           uv run pytest -q -m core_parity tests/test_package_registration.py
           packages/cruxible-provider-runtime/tests/test_single_file.py
 
+  core-parity-main:
+    name: parity with core's main branch
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check out core at main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: cruxible-ai/cruxible
+          ref: main
+          path: core
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync
+      - name: Give core's model an interpreter of its own
+        run: |
+          uv venv "$RUNNER_TEMP/core-venv" --python 3.12
+          uv pip install --python "$RUNNER_TEMP/core-venv" \
+            core/packages/cruxible-client packages/cruxible-provider-runtime
+          echo "CRUXIBLE_CORE_PYTHON=$RUNNER_TEMP/core-venv/bin/python" >> "$GITHUB_ENV"
+      - name: Hold every schema-3 registration to core's model and law
+        run: >-
+          uv run pytest -q -m core_parity tests/test_package_registration.py
+          packages/cruxible-provider-runtime/tests/test_single_file.py
+
   engine-collect:
+    if: github.event_name != 'schedule'
     name: engine lane collects without engines
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -89,11 +121,12 @@ jobs:
         run: uv run pytest -q -m engine --collect-only
 
   lint:
+    if: github.event_name != 'schedule'
     name: ruff
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -101,6 +134,7 @@ jobs:
       - run: uv run ruff format --check .
 
   typecheck:
+    if: github.event_name != 'schedule'
     name: mypy (${{ matrix.package }})
     runs-on: ubuntu-latest
     strategy:
@@ -113,8 +147,8 @@ jobs:
           - cruxible-provider-docs
           - cruxible-provider-quant
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -122,11 +156,12 @@ jobs:
         run: uv run mypy packages/${{ matrix.package }}/src
 
   digest-goldens:
+    if: github.event_name != 'schedule'
     name: digest goldens
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -141,11 +176,12 @@ jobs:
           git diff --exit-code -- packages/cruxible-provider-runtime/tests/fixtures/golden
 
   egress-conformance:
+    if: github.event_name != 'schedule'
     name: egress conformance (no network)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -163,13 +199,14 @@ jobs:
         run: uv run pytest -q -m egress_conformance
 
   packaging:
+    if: github.event_name != 'schedule'
     name: packaging invariants
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync
@@ -192,14 +229,15 @@ jobs:
         run: uv run python scripts/dependency_closure_digests.py
 
   licenses:
+    if: github.event_name != 'schedule'
     name: licenses and SBOM
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
-      - uses: anchore/sbom-action/download-syft@v0
+      - uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
       - name: Assert every package ships Apache-2.0 and a NOTICE
         run: |
           for package in packages/*/; do
@@ -216,7 +254,7 @@ jobs:
             name="$(basename "$package")"
             syft scan "dir:$package" -o cyclonedx-json="sbom/$name.cdx.json"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
           path: sbom/
@@ -247,8 +285,8 @@ jobs:
           - package: cruxible-provider-docs
             extra: paddleocr
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: ${{ env.UV_VERSION }}
       - name: Install the plane package with its engine extra
