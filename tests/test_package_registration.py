@@ -525,6 +525,24 @@ def test_every_registration_is_valid_under_cores_model(tmp_path: Path) -> None:
 
 
 @pytest.mark.core_parity
+def test_core_and_runtime_reject_dotted_credential_slot_names(web_copy: Path) -> None:
+    """A legacy delivery ref cannot be used as a Line secret slot."""
+    document = _document(web_copy)
+    search = next(op for op in document["operations"] if op["name"] == "search.web")
+    search["secrets"][0]["name"] = "search.web.instance_credential"
+    _rewrite(web_copy, document)
+    with pytest.raises(ValueError, match="secret slot name"):
+        load_registration(web_copy)
+    result = subprocess.run(
+        [_core_python(), "-c", _CORE_PARITY],
+        input=canonical_json([str(web_copy)]),
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert b"search.web.instance_credential" in result.stderr
+
+
+@pytest.mark.core_parity
 @pytest.mark.parametrize("script", ["render_web_contracts.py", "render_noop_contracts.py"])
 def test_the_carried_contracts_are_what_the_renderers_write(script: str) -> None:
     """The renderers build each copy with core's Contract model; the files hold their output."""

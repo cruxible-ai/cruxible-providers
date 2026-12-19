@@ -13,8 +13,8 @@ permissions:
 
 env:
   UV_VERSION: "0.8.13"
-  # Core v0.8.1 is the registration model checked on pushes and pull requests.
-  CORE_COMMIT: "32c3579f4e3127da22027c88b9693adb611f6c5e"
+  # Core v0.8.2 is the registration model checked on pushes and pull requests.
+  CORE_COMMIT: "babd4184107a7b488b3670756e2c40c5e79ab19f"
 
 jobs:
   # Reserve the nightly run for core-parity-main.
