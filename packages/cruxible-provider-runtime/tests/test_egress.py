@@ -150,3 +150,16 @@ def test_a_recorded_ipv6_websocket_compares_against_its_dynamic_declaration() ->
     recorder.record("ws://[::1]:9000/live")
     comparison = compare_egress((DYNAMIC_TARGET_FROM_RUN_INPUT,), recorder.observed())
     assert set(comparison.observed) == {"wss://[2001:db8::1]", "ws://[::1]:9000"}
+
+
+def test_double_slash_in_a_path_is_not_a_scheme() -> None:
+    assert normalize_endpoint("api.example:8443/a//b") == "https://api.example:8443"
+
+
+@pytest.mark.parametrize(
+    "address", ["api.example:bad", "https://api.example:65536", "https://[::1"]
+)
+def test_invalid_hosts_and_ports_are_typed_refusals(address: str) -> None:
+    with pytest.raises(RefusalError) as exc:
+        normalize_endpoint(address)
+    assert exc.value.code == RefusalCode.UNDECLARED_EGRESS

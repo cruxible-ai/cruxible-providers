@@ -113,9 +113,16 @@ def normalize_endpoint(value: str) -> str:
     """Normalise a URL or ``host:port`` string to ``scheme://host[:port]``."""
 
     candidate = value.strip()
-    if "//" not in candidate:
+    if "://" not in candidate:
         candidate = f"https://{candidate}"
-    parts = urlsplit(candidate)
+    try:
+        parts = urlsplit(candidate)
+        port = parts.port
+    except ValueError as exc:
+        raise refuse(
+            RefusalCode.UNDECLARED_EGRESS,
+            "cannot normalise endpoint with an invalid host or port",
+        ) from exc
     scheme = (parts.scheme or "https").lower()
     host = (parts.hostname or "").lower()
     if not host:
@@ -127,7 +134,6 @@ def normalize_endpoint(value: str) -> str:
     # An IPv6 literal keeps its brackets, so the result normalises to itself.
     if ":" in host:
         host = f"[{host}]"
-    port = parts.port
     if port is None or port == _DEFAULT_PORTS.get(scheme):
         return f"{scheme}://{host}"
     return f"{scheme}://{host}:{port}"
