@@ -91,3 +91,26 @@ def test_stream_limits_do_not_trust_the_directory(
         message = "unpacked size" if limit == "total" else "member exceeds its size"
         with pytest.raises(ValueError, match=message), wheels.wheel_registration(path):
             pytest.fail("accepted a stream longer than its limit")
+
+
+@pytest.mark.parametrize(
+    "entry", ["../other/registration.json", "/other/registration.json", "absent/registration.json"]
+)
+def test_wheel_record_can_only_reference_extracted_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    path = _wheel(tmp_path)
+    with ZipFile(path, "a") as archive:
+        archive.writestr("sample-1.0.dist-info/RECORD", f"{entry},,\n")
+    monkeypatch.setattr(wheels, "PathDistribution", lambda *_: pytest.fail("unchecked RECORD"))
+    with pytest.raises(ValueError, match="extracted members"), wheels.wheel_registration(path):
+        pytest.fail("accepted a path outside the wheel")
+
+
+def test_wheel_record_has_a_row_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _wheel(tmp_path)
+    with ZipFile(path, "a") as archive:
+        archive.writestr("sample-1.0.dist-info/RECORD", f"{METADATA},,\n" * 3)
+    monkeypatch.setattr(wheels, "MAX_ENTRIES", 2)
+    with pytest.raises(ValueError, match="RECORD"), wheels.wheel_registration(path):
+        pytest.fail("unbounded RECORD rows")

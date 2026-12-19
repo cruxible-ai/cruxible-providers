@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import stat
 from collections.abc import Iterator
@@ -77,6 +78,21 @@ def wheel_pin(path: Path) -> ResolvedDistribution:
     )
 
 
+def _check_record(metadata: Path, members: set[str]) -> None:
+    # PathDistribution.files can consult the filesystem for each RECORD
+    # entry. Restrict that lookup to the members we actually extracted.
+    record = metadata / "RECORD"
+    if not record.is_file():
+        raise ValueError("provider wheel has no RECORD")
+    try:
+        with record.open(encoding="utf-8", newline="") as stream:
+            for number, row in enumerate(csv.reader(stream), start=1):
+                if number > MAX_ENTRIES or len(row) != 3 or row[0] not in members:
+                    raise ValueError("wheel RECORD must name only extracted members")
+    except csv.Error as exc:
+        raise ValueError("invalid wheel RECORD") from exc
+
+
 @contextmanager
 def wheel_registration(path: Path) -> Iterator[RegistrationBundle]:
     """Inspect one wheel's data in disposable storage; execute no entry point."""
@@ -112,4 +128,5 @@ def wheel_registration(path: Path) -> Iterator[RegistrationBundle]:
         metadata = tuple(root.glob("*.dist-info"))
         if len(metadata) != 1:
             raise ValueError("wheel must carry exactly one top-level distribution")
+        _check_record(metadata[0], seen)
         yield registration_from_distribution(PathDistribution(metadata[0]))
