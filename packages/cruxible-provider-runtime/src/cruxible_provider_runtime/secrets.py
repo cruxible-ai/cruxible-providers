@@ -97,8 +97,9 @@ def open_secret_channel(secrets: SecretBundle) -> Iterator[int]:
             limit_bytes=MAX_SECRET_BUNDLE_BYTES,
             refs=sorted(secrets),
         )
+    # Keep close-on-exec in the parent. Only the selected child receives the
+    # read end, through the executor's explicit pass_fds.
     read_fd, write_fd = os.pipe()
-    os.set_inheritable(read_fd, True)
     writer = threading.Thread(target=_write_bundle, args=(write_fd, payload), daemon=True)
     writer.start()
     try:

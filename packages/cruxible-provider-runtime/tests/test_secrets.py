@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -23,6 +25,24 @@ DUMMY = {"provider.api_key": "dummy-credential-9f3c1a"}
 def test_channel_round_trip() -> None:
     with open_secret_channel(DUMMY) as fd:
         assert read_secrets(os.dup(fd)) == DUMMY
+
+
+def test_only_explicitly_passed_secret_channel_reaches_child() -> None:
+    with open_secret_channel(DUMMY) as fd:
+        assert not os.get_inheritable(fd)
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json, os, sys; assert json.load(os.fdopen(int(sys.argv[1])))",
+                str(fd),
+            ],
+            pass_fds=(fd,),
+            capture_output=True,
+            timeout=10,
+        )
+        assert child.returncode == 0, child.stderr
+        assert not os.get_inheritable(fd)
 
 
 def test_empty_channel_yields_no_secrets() -> None:
