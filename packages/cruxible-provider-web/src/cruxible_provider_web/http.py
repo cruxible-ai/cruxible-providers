@@ -32,6 +32,7 @@ endpoint the operator configured.
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
@@ -47,6 +48,7 @@ from cruxible_provider_runtime.errors import decline
 from .addresses import AddressGuard, Resolver
 from .operations import (
     CROSS_ORIGIN_CREDENTIALED_REDIRECT,
+    PROVIDER_DECLINED,
     REDIRECT_LIMIT,
     UNSUPPORTED_REDIRECT_SCHEME,
 )
@@ -139,7 +141,7 @@ class RecordingClient:
             # header to the destination before this client can look at it.
             follow_redirects=False,
             transport=transport,
-            headers={"user-agent": USER_AGENT},
+            headers={"user-agent": USER_AGENT, "accept-encoding": "gzip, deflate"},
             event_hooks={"request": [lambda request: recorder.record(str(request.url))]},
         )
 
@@ -203,21 +205,58 @@ class RecordingClient:
             self._guard.vet(url)
 
     def _read(self, response: httpx.Response, cap_bytes: int) -> HttpResponse:
-        chunks: list[bytes] = []
-        read = 0
-        for chunk in response.iter_bytes():
-            read += len(chunk)
-            if read > cap_bytes:
-                response.close()
-                raise ResponseTooLarge(cap_bytes, read)
-            chunks.append(chunk)
         return HttpResponse(
             status_code=response.status_code,
             headers={key.lower(): value for key, value in response.headers.items()},
-            body=b"".join(chunks),
+            body=_bounded_body(response, cap_bytes),
             final_url=str(response.url),
             from_recording=self._recording_id,
         )
+
+
+def _bounded_body(response: httpx.Response, cap_bytes: int) -> bytes:
+    """Bound both wire and decoded bytes, including the first inflate call.
+
+    httpx's iter_bytes() expands an entire chunk before yielding it. Read raw
+    chunks and give zlib at most one byte beyond the remaining allowance.
+    """
+
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"identity", "gzip", "deflate"}:
+        raise decline(PROVIDER_DECLINED, "unsupported or stacked HTTP content encoding")
+    if response.is_stream_consumed:
+        # In-memory transports can hand us an already decoded response.
+        if len(response.content) > cap_bytes:
+            raise ResponseTooLarge(cap_bytes, len(response.content))
+        return response.content
+
+    decoder = None
+    if encoding != "identity":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
+    body = bytearray()
+    raw_bytes = 0
+    for chunk in response.iter_raw():
+        raw_bytes += len(chunk)
+        if raw_bytes > cap_bytes:
+            raise ResponseTooLarge(cap_bytes, raw_bytes)
+        if decoder is None:
+            body.extend(chunk)
+            continue
+        while chunk:
+            try:
+                decoded = decoder.decompress(chunk, min(65536, cap_bytes - len(body) + 1))
+            except zlib.error as exc:
+                raise decline(PROVIDER_DECLINED, "invalid compressed HTTP response") from exc
+            if len(body) + len(decoded) > cap_bytes:
+                raise ResponseTooLarge(cap_bytes, len(body) + len(decoded))
+            body.extend(decoded)
+            if decoder.unused_data:
+                raise decline(PROVIDER_DECLINED, "trailing data in compressed HTTP response")
+            chunk = decoder.unconsumed_tail
+    # A complete stream needs no unbounded flush. Never accept a partial body.
+    if decoder is not None and not decoder.eof:
+        raise decline(PROVIDER_DECLINED, "incomplete compressed HTTP response")
+    return bytes(body)
 
 
 def _next_hop(current: str, location: str, *, credentialed: bool) -> str:
