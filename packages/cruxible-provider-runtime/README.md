@@ -318,7 +318,7 @@ up. The line is `shim_refused: <code>`, and the codes are closed:
 | `secret_path_not_memory_backed` | The path's mount is not tmpfs or ramfs |
 | `secret_path_unverifiable` | The filesystem type could not be read at all (see the platform note below) |
 | `secret_path_unreadable` | Missing, a symlink, or not a regular file — a FIFO, directory, socket or device included |
-| `secret_path_not_exclusive` | The bundle had a second name before the unlink, or still had one after it |
+| `secret_path_not_exclusive` | The bundle permissions were too broad, it had a second name before the unlink, or it still had one after it |
 | `secret_bundle_too_large` | Over `MAX_SECRET_BUNDLE_BYTES` (64 KiB), the same rule `secrets` enforces, one process earlier |
 | `secret_pipe_fd_invalid` | Not an open pipe, a standard stream, or a number no descriptor could have |
 | `secret_pipe_timeout` | The delivery did not reach its end inside the deadline |
@@ -340,9 +340,10 @@ portable delivery.
 
 ### What the executor owes
 
-1. **Deliver on memory, never on a mount.** A tmpfs file or a one-shot pipe. A
-   bind-mounted secret file is not a delivery this shim will accept, and the
-   no-host-mounts rule excludes it before the shim ever sees it.
+1. **Use a private tmpfs file or a one-shot pipe.** For a file owned by
+   the shim's effective user, use mode 0600. Group access is allowed only
+   when the owner differs. The shim rejects all world permissions. The
+   executor must exclude host bind mounts.
 2. **Deliver on a mount private to this run, and writable by nothing else.**
    This is the obligation the shim cannot check for you. *Memory-backed is not
    private.* `fstatfs` answers "is this tmpfs or ramfs", and a `/dev/shm` shared
