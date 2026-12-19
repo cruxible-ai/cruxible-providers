@@ -289,6 +289,20 @@ def test_every_provider_image_enters_through_the_secret_shim(package: Path) -> N
     assert "ENTRYPOINT []" not in text
 
 
+def test_browser_image_provisions_chromium_before_dropping_privileges() -> None:
+    dockerfile = REPO_ROOT / "packages/cruxible-provider-web/container/Dockerfile"
+    build, final = dockerfile.read_text().rsplit("FROM ", 1)
+    assert "COPY cruxible-provider-runtime/src" in build
+    assert "uv sync --locked --no-dev --no-editable" in build
+    before_user, _ = final.split("USER 10001")
+    assert 'ARG PROVIDER_EXTRAS=""' in before_user
+    assert "PLAYWRIGHT_BROWSERS_PATH=/opt/provider/browsers" in before_user
+    browser_only = before_user.split('if [ "$PROVIDER_EXTRAS" = "browser" ]; then')[1].split("fi")[
+        0
+    ]
+    assert "playwright install --with-deps --only-shell chromium" in browser_only
+
+
 def test_no_source_file_names_a_person() -> None:
     """Attribution is by role. Public artifacts carry no personal names."""
 
