@@ -254,6 +254,9 @@ per run by an `instance_url` coordinate; a run without one declines. The shipped
 manifest declares `dynamic:target-from-configuration`, so any configured
 instance is admitted and its egress recorded. A manifest that lists concrete
 origins instead refuses an instance outside them (`undeclared_instance`).
+Search redirects must stay on the configured origin, even without credentials.
+The HTTP clients ignore ambient proxy and TLS trust settings and discard
+cookies between requests.
 
 ## Private addresses
 

@@ -45,7 +45,7 @@ from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunCo
 
 from .addresses import require_http_url
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
-from .http import ClientFactory, default_client_factory, valid_credential_value
+from .http import ClientFactory, ResponseTooLarge, default_client_factory, valid_credential_value
 from .operations import PROVIDER_DECLINED, SEARCH_OPERATION, UNDECLARED_INSTANCE
 
 __all__ = ["CREDENTIAL_REF", "TIME_RANGES", "SearxngSearch"]
@@ -102,8 +102,18 @@ class SearxngSearch:
             url=request_url,
             timeout_seconds=max(1.0, context.budgets.wall_clock_seconds * 0.8),
         )
-        with client:
-            response = client.get(request_url, headers=headers, cap_bytes=RESPONSE_CAP_BYTES)
+        try:
+            with client:
+                response = client.get(
+                    request_url,
+                    headers=headers,
+                    cap_bytes=RESPONSE_CAP_BYTES,
+                    same_origin_only=True,
+                )
+        except Declined as exc:
+            return ProviderResult(status="refused", refusal=exc.refusal)
+        except ResponseTooLarge:
+            return ProviderResult.refused(PROVIDER_DECLINED, "the instance response is too large")
 
         if not 200 <= response.status_code < 300:
             return ProviderResult.failed(

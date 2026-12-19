@@ -147,6 +147,7 @@ class RecordingClient:
             # docstring: automatic following discloses a caller-named credential
             # header to the destination before this client can look at it.
             follow_redirects=False,
+            trust_env=False,
             transport=transport,
             headers={"user-agent": USER_AGENT, "accept-encoding": "gzip, deflate"},
             event_hooks={"request": [lambda request: recorder.record(str(request.url))]},
@@ -162,7 +163,12 @@ class RecordingClient:
         self._client.close()
 
     def get(
-        self, url: str, *, headers: Mapping[str, str] | None = None, cap_bytes: int
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        cap_bytes: int,
+        same_origin_only: bool = False,
     ) -> HttpResponse:
         """GET ``url``, following its redirect chain, reading at most ``cap_bytes``.
 
@@ -189,6 +195,8 @@ class RecordingClient:
         target = require_http_url(url)
         for _ in range(MAX_REDIRECTS + 1):
             self.vet(target)
+            # Each hop carries only credentials explicitly supplied by the adapter.
+            self._client.cookies.clear()
             try:
                 with self._client.stream("GET", target, headers=carried) as response:
                     location = response.headers.get("location")
@@ -203,7 +211,10 @@ class RecordingClient:
                 raise decline(PROVIDER_DECLINED, "invalid redirect URL") from exc
             # Outside the `with`: the hop is decided on what the origin said, and
             # the connection it said it on is of no further use.
-            target = _next_hop(str(response.url), location, credentialed=bool(carried))
+            current = str(response.url)
+            target = _next_hop(current, location, credentialed=bool(carried))
+            if same_origin_only and normalize_endpoint(current) != normalize_endpoint(target):
+                raise decline(PROVIDER_DECLINED, "redirect left the configured instance origin")
         raise decline(
             REDIRECT_LIMIT,
             f"the redirect chain did not settle within {MAX_REDIRECTS} hops",
@@ -393,8 +404,8 @@ class PinnedTransport(httpx.HTTPTransport):
     def __init__(
         self, guard: AddressGuard, *, network_backend: httpcore.NetworkBackend | None = None
     ) -> None:
-        ssl_context = httpx.create_ssl_context()
-        super().__init__(verify=ssl_context)
+        ssl_context = httpx.create_ssl_context(trust_env=False)
+        super().__init__(verify=ssl_context, trust_env=False)
         self._pool = httpcore.ConnectionPool(
             ssl_context=ssl_context,
             network_backend=_PinnedBackend(guard, network_backend or httpcore.SyncBackend()),

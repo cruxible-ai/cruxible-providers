@@ -46,8 +46,10 @@ class _CapturingClient:
     def __exit__(self, *exc_info: object) -> None:
         return None
 
-    def get(self, url: str, *, headers: Any = None, cap_bytes: int) -> HttpResponse:
-        del cap_bytes
+    def get(
+        self, url: str, *, headers: Any = None, cap_bytes: int, same_origin_only: bool = False
+    ) -> HttpResponse:
+        del cap_bytes, same_origin_only
         self.urls.append(url)
         self.headers.append(dict(headers or {}))
         return HttpResponse(
@@ -408,3 +410,62 @@ def test_invalid_and_userinfo_urls_are_never_echoed_or_contacted(operation: str,
     assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
     assert "marker" not in repr(result)
     assert recorder.observed() == []
+
+
+@pytest.mark.parametrize(
+    ("destination", "status"),
+    [
+        ("https://other.example/search", "refused"),
+        ("http://instance.example/search", "refused"),
+        ("https://instance.example:8443/search", "refused"),
+        ("/alternate", "ok"),
+    ],
+)
+def test_search_stays_at_the_configured_origin_without_credentials(
+    destination: str, status: str
+) -> None:
+    import httpx
+
+    seen: list[httpx.URL] = []
+
+    def send(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"location": destination})
+        return httpx.Response(200, json={"results": []})
+
+    def factory(recorder: EgressRecorder, *, url: str, timeout_seconds: float) -> RecordingClient:
+        return RecordingClient(
+            recorder, timeout_seconds=timeout_seconds, transport=httpx.MockTransport(send)
+        )
+
+    result = SearxngSearch(client_factory=factory)(
+        _context(
+            "search.web",
+            input={"query": "test"},
+            coordinates={"instance_url": "https://instance.example"},
+        )
+    )
+    assert result.status == status
+    if status == "refused":
+        assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+        assert len(seen) == 1
+    else:
+        assert len(seen) == 2
+
+
+def test_search_refuses_a_response_over_its_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cruxible_provider_web import search
+
+    monkeypatch.setattr(search, "RESPONSE_CAP_BYTES", 4)
+    result = SearxngSearch()(
+        _context(
+            "search.web",
+            input={"query": "tide gauge"},
+            coordinates={"instance_url": "https://fixture.invalid"},
+            declared_endpoints=("https://fixture.invalid",),
+        )
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "too large" in result.refusal.message
+    assert result.refusal.detail == {}
