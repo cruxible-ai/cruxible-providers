@@ -133,6 +133,17 @@ def test_inspection_does_not_import_provider_code(
     assert load_registration(descriptor.parent).manifest
 
 
+def test_registration_json_nesting_limit_is_a_validation_error(
+    package_copy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def too_deep(raw: bytes) -> object:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(ValueError, match="is not a JSON object"):
+        load_registration(package_copy)
+
+
 def _document(root: Path) -> dict[str, Any]:
     document: dict[str, Any] = json.loads((root / "registration.json").read_text())
     return document

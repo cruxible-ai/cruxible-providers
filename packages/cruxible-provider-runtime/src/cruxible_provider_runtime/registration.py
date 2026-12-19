@@ -880,7 +880,7 @@ class RegistrationBundle:
 def _document(raw: bytes) -> dict[str, Any]:
     try:
         document = json.loads(raw)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError("registration.json is not a JSON object") from exc
     if not isinstance(document, dict):
         raise ValueError("registration.json is not a JSON object")
