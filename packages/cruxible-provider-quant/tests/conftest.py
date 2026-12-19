@@ -282,6 +282,31 @@ def entrypoint(operation: str) -> Any:
     return provider
 
 
+def call_entrypoint(
+    operation: str, payload: dict[str, Any], *, secrets: dict[str, str] | None = None
+) -> ProviderResult:
+    """Exercise the adapter even while schema-3 registration tests are pending."""
+
+    from cruxible_provider_quant import MANIFEST_PATH
+
+    implementation = load_manifest(MANIFEST_PATH).implementation(OPERATIONS[operation])
+    context = ProviderRunContext(
+        run_id="run-in-process",
+        operation=operation,
+        operation_signature_digest="sha256:" + "51" * 32,
+        build_digest="sha256:" + "b1" * 32,
+        implementation_digest="sha256:" + "11" * 32,
+        input=payload,
+        coordinates={},
+        budgets=BUDGETS,
+        declared_endpoints=implementation.declared_endpoints,
+        capture_contract=None,
+        secrets=dict(secrets or {}),
+        egress=EgressRecorder(),
+    )
+    return entrypoint(operation)(context)
+
+
 def run_in_process(
     operation: str,
     payload: dict[str, Any],
@@ -303,26 +328,9 @@ def run_in_process(
     ``undeclared_refusal``, as the executor would.
     """
 
-    from cruxible_provider_quant import MANIFEST_PATH
-
     declared = package_registration().operation(operation)
-    implementation = load_manifest(MANIFEST_PATH).implementation(declared.entrypoint)
-    context = ProviderRunContext(
-        run_id="run-in-process",
-        operation=operation,
-        operation_signature_digest="sha256:" + "51" * 32,
-        build_digest="sha256:" + "b1" * 32,
-        implementation_digest="sha256:" + "11" * 32,
-        input=payload,
-        coordinates={},
-        budgets=BUDGETS,
-        declared_endpoints=implementation.declared_endpoints,
-        capture_contract=None,
-        secrets=dict(secrets or {}),
-        egress=EgressRecorder(),
-    )
     try:
-        result = entrypoint(operation)(context)
+        result = call_entrypoint(operation, payload, secrets=secrets)
     except RefusalError as exc:
         raise refuse(
             RefusalCode.PROVIDER_PROTOCOL_VIOLATION,

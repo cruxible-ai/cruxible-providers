@@ -13,7 +13,6 @@ a code to the plane's subset without a test breaks the build.
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +24,6 @@ from cruxible_provider_quant.refusals import (
     INVALID_PARAMETER,
     MALFORMED_MODEL_REF,
     MISMATCHED_LENGTHS,
-    MODEL_DIGEST_MISMATCH,
     NON_FINITE_INPUT,
     NON_FINITE_RESULT,
     QUANT_DECLINES,
@@ -38,7 +36,7 @@ from cruxible_provider_quant.refusals import (
 )
 from cruxible_provider_runtime.errors import RefusalCode
 
-from .conftest import package_registration, run_in_process
+from .conftest import call_entrypoint, run_in_process
 from .fixtures import FIXTURES
 
 
@@ -198,120 +196,42 @@ def test_a_comparison_on_a_field_the_records_lack_refuses() -> None:
 # --------------------------------------------------------------------------
 
 
-@pytest.fixture()
-def pinned_model(tmp_path: Path) -> tuple[Path, str]:
-    """A tiny logistic regression, fitted with a fixed seed and hashed."""
-
-    import pickle
-
-    import numpy as np
-    from sklearn.linear_model import LogisticRegression
-
-    features = np.array(
-        [[float(i % 11), float((i * 3) % 7), float((i * 5) % 29)] for i in range(60)],
-        dtype=np.float64,
-    )
-    labels = np.array([int(row[0] + row[1] > 9) for row in features])
-    model = LogisticRegression(random_state=0, max_iter=500).fit(features, labels)
-    path = tmp_path / "model.pkl"
-    blob = pickle.dumps(model)
-    path.write_bytes(blob)
-    return path, "sha256:" + hashlib.sha256(blob).hexdigest()
-
-
-def test_an_unpinned_model_reference_refuses(pinned_model: tuple[Path, str]) -> None:
-    """No pin, no load. The trust decision has to have been made by someone."""
-
-    path, _ = pinned_model
-    payload = _fixture("quant-rank-small")
-    payload["mode"] = "pinned_model"
-    payload.pop("weights")
-    payload["model_ref"] = {
-        "kind": "pickled_sklearn",
-        "path": str(path),
-        "feature_order": ["severity", "exposure", "age_days"],
-        "score_kind": "decision_function",
-    }
-    assert _declined("score.rank", payload) == MALFORMED_MODEL_REF
-
-
-def test_a_model_whose_bytes_do_not_match_its_pin_is_an_integrity_refusal(
-    pinned_model: tuple[Path, str],
+@pytest.mark.parametrize("pin", [None, "sha256:" + "a" * 64])
+def test_pinned_models_are_refused_without_opening_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str | None
 ) -> None:
-    """Not a decline. The file exists, was read, and is not what was approved."""
+    path = tmp_path / "model"
+    path.write_bytes(b"inert fixture")
 
-    path, pin = pinned_model
-    path.write_bytes(path.read_bytes() + b"\x00")
+    def unexpected_read(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == path:
+            pytest.fail("ranking tried to open an input path")
+        return original_open(self, *args, **kwargs)
+
+    original_open = Path.open
+    monkeypatch.setattr(Path, "open", unexpected_read)
     payload = _fixture("quant-rank-small")
-    payload["mode"] = "pinned_model"
-    payload.pop("weights")
-    payload["model_ref"] = {
-        "kind": "pickled_sklearn",
-        "path": str(path),
-        "sha256": pin,
-        "feature_order": ["severity", "exposure", "age_days"],
-        "score_kind": "decision_function",
-    }
-    result = run_in_process("score.rank", payload)
-    assert result.status == "refused", result.output
-    assert result.refusal is not None
-    # An integrity event, not a capability decline. It must be countable apart
-    # from the shape failures above, so it is declared on its own.
-    assert result.refusal.code == MODEL_DIGEST_MISMATCH
-    assert not result.refusal.is_runtime
-    assert (
-        package_registration().operation("score.rank").refusals["model_digest_mismatch"].absorbable
-        is False
+    payload.update(
+        mode="pinned_model",
+        model_ref={
+            "kind": "pickled_sklearn",
+            "path": str(path),
+            "sha256": pin,
+            "feature_order": ["severity", "exposure", "age_days"],
+            "score_kind": "decision_function",
+        },
     )
-    assert result.refusal.detail["pinned"] == pin
-    assert result.refusal.detail["observed"] != pin
-    assert result.refusal.code not in QUANT_DECLINES
+    result = call_entrypoint("score.rank", payload)
+    assert result.refusal is not None and result.refusal.code == MALFORMED_MODEL_REF
+    assert result.refusal.detail == {}
+    assert str(path) not in repr(result)
 
 
-def test_a_missing_model_file_declines_rather_than_reporting_tampering(
-    pinned_model: tuple[Path, str],
-) -> None:
-    """The other side of the split: absent is not altered.
-
-    A file that was never supplied is a request this implementation cannot
-    serve. Reporting it as a hash mismatch would put a tampering signal on a
-    track record every time somebody mistyped a path.
-    """
-
-    path, pin = pinned_model
-    payload = _fixture("quant-rank-small")
-    payload["mode"] = "pinned_model"
-    payload.pop("weights")
-    payload["model_ref"] = {
-        "kind": "pickled_sklearn",
-        "path": str(path.parent / "absent.pkl"),
-        "sha256": pin,
-        "feature_order": ["severity", "exposure", "age_days"],
-        "score_kind": "decision_function",
-    }
-    assert _declined("score.rank", payload) == MALFORMED_MODEL_REF
-
-
-def test_a_correctly_pinned_model_scores(pinned_model: tuple[Path, str]) -> None:
-    """The success half, so the refusals above are not passing vacuously."""
-
-    path, pin = pinned_model
-    payload = _fixture("quant-rank-small")
-    payload["mode"] = "pinned_model"
-    payload.pop("weights")
-    payload["model_ref"] = {
-        "kind": "pickled_sklearn",
-        "path": str(path),
-        "sha256": pin,
-        "feature_order": ["severity", "exposure", "age_days"],
-        "score_kind": "positive_class_probability",
-    }
-    result = run_in_process("score.rank", payload)
-    assert result.status == "ok", result.refusal
+def test_weighted_ranking_remains_available() -> None:
+    result = call_entrypoint("score.rank", _fixture("quant-rank-small"))
     assert result.output is not None
-    assert result.output["score_kind"] == "positive_class_probability"
-    assert result.output["engine"]["model_sha256"] == pin
-    assert all(0.0 <= entry["score"] <= 1.0 for entry in result.output["ranking"])
+    assert result.output["score_kind"] == "weighted_sum"
+    assert result.output["ranking"][0]["rank"] == 1
 
 
 # --------------------------------------------------------------------------

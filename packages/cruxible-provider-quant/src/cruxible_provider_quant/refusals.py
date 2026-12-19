@@ -12,12 +12,6 @@ exactly the ones its implementation can return.
 a cache-integrity failure — and reserves them for its own machinery: an
 operation cannot declare one, and provider code that returns or raises one is a
 protocol violation.
-
-**This never extended to integrity.** A model file whose bytes do not hash to
-their pin is not a capability limit, so it is not in :data:`QUANT_DECLINES`. It
-is ``score.rank``'s separately declared :data:`MODEL_DIGEST_MISMATCH`
-(:data:`INTEGRITY_REFUSALS`), not absorbable, countable apart from every
-decline.
 """
 
 from __future__ import annotations
@@ -30,11 +24,9 @@ __all__ = [
     "DECLARED_FAMILY_MISMATCH",
     "DEGENERATE_SCALE",
     "INSUFFICIENT_SERIES_LENGTH",
-    "INTEGRITY_REFUSALS",
     "INVALID_PARAMETER",
     "MALFORMED_MODEL_REF",
     "MISMATCHED_LENGTHS",
-    "MODEL_DIGEST_MISMATCH",
     "NON_FINITE_INPUT",
     "NON_FINITE_RESULT",
     "QUANT_DECLINES",
@@ -76,12 +68,6 @@ QUANT_DECLINES: tuple[str, ...] = (
     INVALID_PARAMETER,
 )
 """Every rule a quantitative operation may decline under."""
-
-MODEL_DIGEST_MISMATCH = "model_digest_mismatch"
-"""score.rank: the model file was read and its bytes do not hash to their pin."""
-
-INTEGRITY_REFUSALS: tuple[str, ...] = (MODEL_DIGEST_MISMATCH,)
-"""Refusals that report an artifact that is not the one reviewed; never declines."""
 
 
 def decline(code: str, message: str, **detail: Any) -> ProviderResult:
