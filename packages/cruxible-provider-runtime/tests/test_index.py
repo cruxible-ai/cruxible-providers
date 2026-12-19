@@ -145,3 +145,20 @@ def test_a_pinned_local_index_covers_the_artifacts_under_it(url: str, covered: b
     """
 
     assert IndexConfig(index_urls=("file:///srv/index/simple",)).covers(url) is covered
+
+
+@pytest.mark.parametrize("base", [INDEX, "file:///srv/index"])
+@pytest.mark.parametrize(
+    "segment", [".", "..", "%2e", ".%2E", "%2e%2e", "a%2fb", "%5C", "a\\b", "%252e%252e"]
+)
+def test_ambiguous_path_segments_are_never_covered(base: str, segment: str) -> None:
+    config = IndexConfig(index_urls=(base,))
+    assert not config.covers(f"{base}/{segment}/leaf.whl")
+    with pytest.raises(ValueError, match="ambiguous index path"):
+        IndexConfig(index_urls=(f"{base}/{segment}/",))
+
+
+def test_ordinary_escaped_names_are_covered_but_invalid_ports_are_not() -> None:
+    config = IndexConfig(index_urls=(INDEX,))
+    assert config.covers(f"{INDEX}/a%20b/leaf-1%2E0.whl")
+    assert not config.covers("https://index.example:bad/simple/leaf.whl")

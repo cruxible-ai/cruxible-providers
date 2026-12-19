@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -63,6 +63,22 @@ def _effective_host(parts: SplitResult) -> str:
     return host
 
 
+def _path_segments(path: str) -> list[str]:
+    """Compare unambiguous segments only, for both file and HTTPS indexes."""
+
+    segments = []
+    for raw in path.split("/"):
+        if not raw:
+            continue
+        segment = unquote(raw, errors="strict")
+        # Reject encoded separators and nested escapes as well as dot
+        # segments. A transport must not change the path after the pin check.
+        if segment in {".", ".."} or any(c in segment for c in "/\\%\x00"):
+            raise ValueError("ambiguous index path segment")
+        segments.append(segment)
+    return segments
+
+
 class IndexConfig(BaseModel):
     """Pinned index URLs plus the two network postures."""
 
@@ -80,6 +96,8 @@ class IndexConfig(BaseModel):
             parts = urlsplit(url)
             if parts.scheme not in {"https", "file"} or not (parts.netloc or parts.path):
                 raise ValueError(f"index URL must be https or file, got {url!r}")
+            _effective_port(parts)
+            _path_segments(parts.path)
         return value
 
     def covers(self, url: str) -> bool:
@@ -91,21 +109,25 @@ class IndexConfig(BaseModel):
         (``/simple-evil/`` under ``/simple``) would slip through.
         """
 
-        candidate = urlsplit(url)
+        try:
+            candidate = urlsplit(url)
+            port = _effective_port(candidate)
+            candidate_segments = _path_segments(candidate.path)
+        except ValueError:
+            return False
         if not candidate.scheme:
             return False
         if candidate.scheme.lower() != "file" and not candidate.hostname:
             return False
-        candidate_segments = [part for part in candidate.path.split("/") if part]
         for index_url in self.index_urls:
             pinned = urlsplit(index_url)
             if candidate.scheme.lower() != pinned.scheme.lower():
                 continue
             if _effective_host(candidate) != _effective_host(pinned):
                 continue
-            if _effective_port(candidate) != _effective_port(pinned):
+            if port != _effective_port(pinned):
                 continue
-            pinned_segments = [part for part in pinned.path.split("/") if part]
+            pinned_segments = _path_segments(pinned.path)
             if candidate_segments[: len(pinned_segments)] == pinned_segments:
                 return True
         return False
