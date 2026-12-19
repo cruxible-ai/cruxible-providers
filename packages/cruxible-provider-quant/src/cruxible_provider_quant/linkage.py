@@ -49,6 +49,7 @@ from .refusals import (
 __all__ = ["DEFAULT_THRESHOLD", "RecordLinkage"]
 
 MAX_UNBLOCKED_RECORDS = 256
+MAX_CANDIDATE_PAIRS = MAX_UNBLOCKED_RECORDS * (MAX_UNBLOCKED_RECORDS - 1) // 2
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 DEFAULT_THRESHOLD = 0.0
@@ -57,6 +58,34 @@ DEFAULT_THRESHOLD = 0.0
 
 def _identifier(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
+
+
+def _bounded_blocks(records: Sequence[Mapping[str, Any]], fields: list[str]) -> bool:
+    """Count candidate pairs before running the joins, including broad blocks.
+
+    Splink combines the rules by union. Counting overlaps twice gives a
+    conservative bound, without retaining the pairs themselves.
+    """
+    if len(records) <= MAX_UNBLOCKED_RECORDS:
+        return True
+    pairs = 0
+    for field in fields:
+        counts: dict[object, int] = {}
+        key_type = None
+        for record in records:
+            key = record.get(field)
+            if key is None:  # SQL equality does not match nulls.
+                continue
+            if key_type is None:
+                key_type = type(key)
+            if not isinstance(key, str | int | float) or type(key) is not key_type:
+                return False  # A coercion could merge groups after the count.
+            previous = counts.get(key, 0)
+            pairs += previous
+            if pairs > MAX_CANDIDATE_PAIRS:
+                return False
+            counts[key] = previous + 1
+    return True
 
 
 class RecordLinkage:
@@ -125,6 +154,13 @@ class RecordLinkage:
                 UNKNOWN_COLUMN,
                 f"blocking_fields name columns the records do not carry: {unknown_blocking}",
                 columns=sorted(str(name) for name in columns),
+            )
+
+        if not _bounded_blocks(records, blocking_fields):
+            return decline(
+                INVALID_PARAMETER,
+                "large inputs require consistently typed scalar blocking keys and "
+                f"at most {MAX_CANDIDATE_PAIRS} candidate pairs across blocks",
             )
 
         threshold = payload.get("threshold_match_probability", DEFAULT_THRESHOLD)

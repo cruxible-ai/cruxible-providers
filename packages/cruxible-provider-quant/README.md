@@ -101,8 +101,10 @@ input Contracts' job.
 
 `match.record` accepts column names of up to 64 ASCII letters, digits and
 underscores, starting with a letter or underscore. Unblocked matching is
-limited to 256 records (32,640 pairs). Splink runs on an in-memory DuckDB
-connection with external access disabled.
+limited to 256 records (32,640 pairs). Larger inputs require scalar blocking
+keys of consistent type and a maximum of 32,640 candidate pairs summed over
+the blocking rules, counting overlaps conservatively. Splink runs on an
+in-memory DuckDB connection with external access disabled.
 
 Calibration accepts up to 1,000 bins, including bins specified by explicit
 edges. Forecasts and STL decomposition accept seasonal periods up to 366

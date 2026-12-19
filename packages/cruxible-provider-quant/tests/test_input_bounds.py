@@ -53,6 +53,38 @@ def test_large_linkage_requires_blocking() -> None:
     _invalid("match.record", payload)
 
 
+@pytest.mark.parametrize("groups", [1, 2])
+def test_blocking_limits_pair_count_across_groups(groups: int) -> None:
+    payload = _payload("quant-linkage-weak-blocking")
+    payload["records"] = [
+        {**payload["records"][0], "unique_id": str(i), "surname": f"family{i % groups}"}
+        for i in range(257 if groups == 1 else 400)
+    ]
+    _invalid("match.record", payload)
+
+
+@pytest.mark.parametrize("value", [1, ["a"], {"name": "a"}])
+def test_large_blocks_need_consistently_typed_scalar_keys(value: object) -> None:
+    payload = _payload("quant-linkage-strong-blocking")
+    payload["records"] = [
+        {**payload["records"][0], "unique_id": str(i), "surname": str(i) if i else value}
+        for i in range(MAX_UNBLOCKED_RECORDS + 1)
+    ]
+    _invalid("match.record", payload)
+
+
+def test_selective_blocking_allows_more_records() -> None:
+    payload = _payload("quant-linkage-strong-blocking")
+    payload["records"] = [
+        {**payload["records"][0], "unique_id": str(i), "surname": f"family{i // 2}"}
+        for i in range(MAX_UNBLOCKED_RECORDS + 2)
+    ]
+    payload["threshold_match_probability"] = 0.0
+    result = call_entrypoint("match.record", payload)
+    assert result.output is not None
+    assert result.output["candidate_pair_count"] == len(payload["records"]) // 2
+
+
 @pytest.mark.parametrize("fields", [["surname"], []])
 def test_splink_uses_a_private_in_memory_connection(
     fields: list[str], monkeypatch: pytest.MonkeyPatch
