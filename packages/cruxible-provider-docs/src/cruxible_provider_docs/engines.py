@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Any, Protocol
 
 from cruxible_provider_runtime.errors import decline
@@ -204,8 +205,6 @@ class DoclingMarkdownEngine:
                 engine=self.name,
             ) from exc
 
-        from io import BytesIO
-
         # The bytes are converted in memory. Writing a caller's document to a
         # temporary file would put it on a disk nobody asked about, and the
         # provider environment is not a security boundary.
@@ -247,6 +246,57 @@ class DoclingMarkdownEngine:
         )
 
 
+# PaddleOCR 3.7's language codes, kept here so replay and the engine agree
+# even in the base environment where PaddleOCR is absent.
+_OCR_LANGUAGES = frozenset(
+    """abq ady af ang ar ava az ba bal be bg bgc bh bho bs bua ca ch che chinese_cht cs cv cy
+    da dar de el en es et eu fa fi fr french ga german gl gom hi hr hu id inh is it japan ka
+    kaa kbd kk korean ku kv ky la lb lbe lez lt lv mah mai mhr mi mk mn mo mr ms mt ne new nl
+    no oc os pi pl ps pt qu rm ro rs_cyrillic rs_latin ru sa sah sck sd sk sl sq sv sw ta tab
+    te tg th tl tr tt tyv udm ug uk ur uz vi xal""".split()  # noqa: SIM905
+)
+MAX_IMAGE_PIXELS = 16_000_000
+MAX_IMAGE_SIDE = 16_384
+
+
+def ocr_language(value: object) -> str:
+    if not isinstance(value, str) or value not in _OCR_LANGUAGES:
+        raise decline(PROVIDER_DECLINED, "unsupported OCR language")
+    return value
+
+
+def _check_image(data: bytes) -> None:
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise decline(
+            ENGINE_UNAVAILABLE, "OCR needs Pillow", required_extra="paddleocr", engine="paddleocr"
+        ) from exc
+
+    try:
+        # Pillow reads the header lazily. Apply its configured threshold as a
+        # hard limit without changing the process-wide setting.
+        with Image.open(BytesIO(data)) as image:
+            width, height = image.size
+            pixels = width * height
+            if (
+                min(width, height) <= 0
+                or max(width, height) > MAX_IMAGE_SIDE
+                or pixels > MAX_IMAGE_PIXELS
+                or (Image.MAX_IMAGE_PIXELS is not None and pixels > Image.MAX_IMAGE_PIXELS)
+                or getattr(image, "n_frames", 1) != 1
+            ):
+                raise decline(PROVIDER_DECLINED, "OCR requires one image within the size limits")
+            image.verify()
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        ValueError,
+    ) as exc:
+        raise decline(PROVIDER_DECLINED, "invalid or oversized OCR image") from exc
+
+
 class PaddleOcrEngine:
     """Text recovery with PaddleOCR. Requires the ``paddleocr`` extra.
 
@@ -259,7 +309,7 @@ class PaddleOcrEngine:
     name = "paddleocr"
 
     def __init__(self, *, language: str = "en") -> None:
-        self._language = language
+        self._language = ocr_language(language)
         self._engine: Any | None = None
 
     def _engine_for(self, language: str) -> Any:
@@ -283,13 +333,13 @@ class PaddleOcrEngine:
         )
         return self._engine
 
-    def read(self, data: bytes, *, filename: str, language: str) -> OcrResult:  # pragma: no cover
-        # Not covered by the default lane by construction: reaching this line
-        # means the engine extra is installed, which is the engine lane.
+    def read(self, data: bytes, *, filename: str, language: str) -> OcrResult:
         import tempfile
         from pathlib import Path
 
-        engine = self._engine_for(language or self._language)
+        language = ocr_language(language or self._language)
+        _check_image(data)
+        engine = self._engine_for(language)
         with tempfile.TemporaryDirectory() as directory:
             # The name is this module's; only the extension comes from the run
             # input, and only after `document_suffix` has established that what

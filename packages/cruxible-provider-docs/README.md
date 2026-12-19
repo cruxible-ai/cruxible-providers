@@ -156,6 +156,10 @@ Docling accepts up to 256 pages and uses local PDF and image models. Stage
 them with `docling-tools models download` or set `DOCLING_ARTIFACTS_PATH` to
 the operator's model directory.
 
+OCR accepts a single image of up to 16 million pixels and 16,384 pixels on
+each side. A stricter Pillow pixel limit also applies. The language must be
+one of the pinned PaddleOCR language codes and defaults to `en`.
+
 ## Running the tests
 
 ```sh
