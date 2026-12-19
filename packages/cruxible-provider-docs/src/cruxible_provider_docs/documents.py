@@ -18,7 +18,13 @@ from typing import Any
 
 from cruxible_provider_runtime.errors import decline
 
-from .recordings import Recording, inline_document, load_document, load_recordings
+from .recordings import (
+    MAX_DOCUMENT_BYTES,
+    Recording,
+    inline_document,
+    load_document,
+    load_recordings,
+)
 
 __all__ = [
     "DEFAULT_SUFFIX",
@@ -188,8 +194,12 @@ def resolve_source(payload: Mapping[str, Any], *, operation: str) -> ResolvedSou
         raise decline(PROVIDER_DECLINED, "an inline source needs content_base64")
     try:
         data = inline_document(content)
-    except Exception as exc:
-        raise decline(PROVIDER_DECLINED, "content_base64 is not valid base64") from exc
+    except ValueError as exc:
+        raise decline(
+            PROVIDER_DECLINED,
+            "content_base64 must be valid base64 within the document size limit",
+            max_bytes=MAX_DOCUMENT_BYTES,
+        ) from exc
     filename = source.get("filename")
     media_type = source.get("media_type")
     if not isinstance(filename, str) or not filename:

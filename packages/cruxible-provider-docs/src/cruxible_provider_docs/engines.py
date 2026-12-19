@@ -24,12 +24,13 @@ runtime machinery's to produce).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from cruxible_provider_runtime.errors import decline
 
-from .documents import ENGINE_UNAVAILABLE, document_suffix
+from .documents import ENGINE_UNAVAILABLE, PROVIDER_DECLINED, document_suffix
 
 __all__ = [
     "DoclingMarkdownEngine",
@@ -100,7 +101,9 @@ class PlainTextEngine:
     def convert(self, data: bytes, *, filename: str, media_type: str) -> MarkdownResult:
         text = data.decode("utf-8", "replace")
         if filename.lower().endswith((".csv", ".tsv")) or media_type.startswith("text/csv"):
-            markdown = _csv_to_markdown(text, delimiter="\t" if filename.endswith(".tsv") else ",")
+            markdown = _csv_to_markdown(
+                text, delimiter="\t" if filename.lower().endswith(".tsv") else ","
+            )
         else:
             markdown = text.strip() + "\n" if text.strip() else ""
         return MarkdownResult(
@@ -111,19 +114,64 @@ class PlainTextEngine:
         )
 
 
+MAX_CSV_ROWS = 10_000
+MAX_CSV_COLUMNS = 256
+MAX_CSV_CELLS = 250_000
+MAX_CSV_ROW_CHARS = 128 * 1024
+
+
 def _csv_to_markdown(text: str, *, delimiter: str) -> str:
     import csv
     import io
 
-    rows = [row for row in csv.reader(io.StringIO(text), delimiter=delimiter) if row]
+    # csv.reader constructs a list for a whole record before returning it.
+    # Limit that allocation even for a long row made of empty cells.
+    record_size = 0
+
+    def lines() -> Iterator[str]:
+        nonlocal record_size
+        source = io.StringIO(text, newline="")
+        while line := source.readline(MAX_CSV_ROW_CHARS + 1):
+            record_size += len(line)
+            if record_size > MAX_CSV_ROW_CHARS:
+                raise decline(PROVIDER_DECLINED, "CSV record exceeds the size limit")
+            yield line
+
+    rows: list[list[str]] = []
+    width = 0
+    try:
+        for row in csv.reader(lines(), delimiter=delimiter):
+            record_size = 0
+            if not row:
+                continue
+            width = max(width, len(row))
+            # The Markdown table is rectangular, even for ragged input.
+            if (
+                width > MAX_CSV_COLUMNS
+                or len(rows) >= MAX_CSV_ROWS
+                or (len(rows) + 1) * width > MAX_CSV_CELLS
+            ):
+                raise decline(PROVIDER_DECLINED, "CSV table exceeds the dimension limits")
+            rows.append(row)
+    except csv.Error as exc:
+        raise decline(PROVIDER_DECLINED, "invalid CSV record") from exc
     if not rows:
         return ""
-    width = max(len(row) for row in rows)
-    padded = [[*row, *[""] * (width - len(row))] for row in rows]
-    header, *body = padded
-    lines = ["| " + " | ".join(header) + " |", "| " + " | ".join(["---"] * width) + " |"]
-    lines += ["| " + " | ".join(row) + " |" for row in body]
-    return "\n".join(lines) + "\n"
+
+    def render(row: list[str]) -> str:
+        cells = [
+            cell.replace("\\", "\\\\")
+            .replace("|", "\\|")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\n", "<br>")
+            for cell in row
+        ]
+        return "| " + " | ".join(cells + [""] * (width - len(row))) + " |"
+
+    output = [render(rows[0]), render(["---"] * width)]
+    output.extend(render(row) for row in rows[1:])
+    return "\n".join(output) + "\n"
 
 
 class DoclingMarkdownEngine:

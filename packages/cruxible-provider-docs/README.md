@@ -145,6 +145,13 @@ class than the run declared refuses, and a conversion that recovers no text from
 a document declared born-digital refuses rather than returning an empty Markdown
 file that looks complete.
 
+## Input limits
+
+An inline document may contain up to 16 MiB of decoded bytes. CSV and TSV
+tables may contain up to 10,000 rows, 256 columns and 250,000 cells after
+padding. A record may contain up to 131,072 characters including line endings.
+The adapter escapes pipes and renders line breaks inside cells as `<br>`.
+
 ## Running the tests
 
 ```sh
