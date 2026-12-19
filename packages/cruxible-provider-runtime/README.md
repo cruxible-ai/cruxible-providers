@@ -257,10 +257,10 @@ python -m cruxible_provider_runtime.container_entry \
 
 Both end in the same thing: an anonymous descriptor carrying a copy of the
 bundle, which is what the child inherits on the fixed number. Path mode copies
-rather than passing the file's own descriptor on purpose — `fstat` measures the
-file at one instant, the child's reader has no cap of its own, and a writer
-still holding the unlinked inode would otherwise decide where the child's EOF
-is.
+so a writer still holding the unlinked inode cannot change the child's
+input. The child independently caps the bundle at 64 KiB and closes the
+descriptor before importing any provider. It caps the run context on stdin at
+64 MiB, allowing a 32 MiB Capture with its base64 transport and metadata.
 
 Neither delivery leaves anything readable behind. The path is unlinked before
 the exec, and the shim refuses rather than exec'ing unless the inode had exactly

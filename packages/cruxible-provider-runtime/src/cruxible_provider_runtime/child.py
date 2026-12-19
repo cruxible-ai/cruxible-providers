@@ -59,6 +59,8 @@ __all__ = ["declared_operations", "main", "reserve_stdout", "resolve_entrypoint"
 
 STDOUT_FD = 1
 STDERR_FD = 2
+# Room for a 32 MiB Capture encoded as base64, plus the run context.
+MAX_RUN_CONTEXT_BYTES = 64 * 1024 * 1024
 
 
 def reserve_stdout() -> int:
@@ -334,7 +336,7 @@ def _declared_run_id(raw: bytes) -> str:
 
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return "unknown"
     if isinstance(document, dict) and isinstance(document.get("run_id"), str):
         return str(document["run_id"])
@@ -344,15 +346,22 @@ def _declared_run_id(raw: bytes) -> str:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     envelope_fd = reserve_stdout()
-    raw = sys.stdin.buffer.read()
+    raw = sys.stdin.buffer.read(MAX_RUN_CONTEXT_BYTES + 1)
     secrets: dict[str, str] = {}
     # Constructed before the try, and read on EVERY exit path. An egress record
     # that survives only a successful return is a record a provider can shed by
     # failing: contact an undeclared endpoint, raise, and the comparison the
     # conformance law rests on would have nothing to compare.
     recorder = EgressRecorder()
-    run_id = _declared_run_id(raw)
+    run_id = "unknown"
     try:
+        if len(raw) > MAX_RUN_CONTEXT_BYTES:
+            raise refuse(
+                RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
+                "run context exceeds the input limit",
+                limit_bytes=MAX_RUN_CONTEXT_BYTES,
+            )
+        run_id = _declared_run_id(raw)
         context = parse_run_context(raw)
         run_id = context.run_id
         # No provider code, including module import, runs with an inherited
@@ -374,7 +383,13 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(OSError):
                 os.close(SECRET_CHANNEL_FD)
         if "--entrypoint" in args:
-            named = args[args.index("--entrypoint") + 1]
+            position = args.index("--entrypoint") + 1
+            if position >= len(args):
+                raise refuse(
+                    RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
+                    "--entrypoint requires a value",
+                )
+            named = args[position]
             if named != context.entrypoint:
                 raise refuse(
                     RefusalCode.PROVIDER_PROTOCOL_VIOLATION,

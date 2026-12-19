@@ -222,3 +222,26 @@ def test_short_credentials_are_matched_literally_only() -> None:
     redactor = Redactor({"short": "ab", "empty": ""})
     assert redactor.text("ab ba YWI=") == f"{REDACTION_PLACEHOLDER} ba YWI="
     assert redactor.leaks("ba YWI=") == []
+
+
+def test_secret_reader_enforces_its_own_limit_and_closes_the_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_runtime import secrets
+
+    payload = b'{"key":"test-value"}'
+    monkeypatch.setattr(secrets, "MAX_SECRET_BUNDLE_BYTES", len(payload) - 1)
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, payload)
+        # The first excess byte is enough. Nonblocking mode also keeps
+        # this regression bounded if a future reader waits for EOF.
+        os.set_blocking(read_fd, False)
+        with pytest.raises(RefusalError) as exc:
+            read_secrets(read_fd)
+        assert exc.value.code is RefusalCode.UNRESOLVED_SECRET_REF
+        assert "test-value" not in str(exc.value)
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        os.close(write_fd)

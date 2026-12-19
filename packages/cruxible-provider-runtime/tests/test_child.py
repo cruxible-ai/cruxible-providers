@@ -555,3 +555,32 @@ finally:
     )
     assert parse_result_envelope(completed.stdout).status == "ok"
     assert b"wrapper cleanup" in completed.stderr
+
+
+@pytest.mark.parametrize("oversize", [True, False])
+def test_child_bounds_stdin_and_checks_an_incomplete_entrypoint(
+    provider_root: Path, oversize: bool
+) -> None:
+    document = _context("sample.upper", "Cases")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from cruxible_provider_runtime import child; "
+            "child.MAX_RUN_CONTEXT_BYTES = 1024; raise SystemExit(child.main())",
+            "--entrypoint",
+        ],
+        input=json.dumps(document).encode() + (b" " * 1024 if oversize else b""),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        check=True,
+        timeout=15,
+    )
+    envelope = parse_result_envelope(completed.stdout)
+    assert envelope.refusal is not None
+    assert envelope.refusal.code == RefusalCode.PROVIDER_PROTOCOL_VIOLATION
+    if oversize:
+        assert envelope.refusal.detail["limit_bytes"] == 1024
+    else:
+        assert envelope.run_id == document["run_id"]
+        assert "--entrypoint requires a value" in envelope.refusal.message

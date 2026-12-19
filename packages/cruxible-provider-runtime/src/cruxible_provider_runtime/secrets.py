@@ -115,19 +115,21 @@ def open_secret_channel(secrets: SecretBundle) -> Iterator[int]:
 def read_secrets(fd: int) -> dict[str, str]:
     """Read the credential bundle from the inherited descriptor (provider side)."""
 
-    chunks: list[bytes] = []
     with os.fdopen(fd, "rb", closefd=True) as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    raw = b"".join(chunks)
+        raw = handle.read(MAX_SECRET_BUNDLE_BYTES + 1)
+    if len(raw) > MAX_SECRET_BUNDLE_BYTES:
+        # The executor can reject a bundle before delivery. On the receiving
+        # side, only an unresolved channel is a Protocol 2.0 harness refusal.
+        raise refuse(
+            RefusalCode.UNRESOLVED_SECRET_REF,
+            "secret channel exceeds the credential bundle limit",
+            limit_bytes=MAX_SECRET_BUNDLE_BYTES,
+        )
     if not raw:
         return {}
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise refuse(
             RefusalCode.UNRESOLVED_SECRET_REF,
             "secret channel did not carry valid UTF-8 JSON",
