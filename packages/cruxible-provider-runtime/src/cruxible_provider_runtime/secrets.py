@@ -16,6 +16,7 @@ inherit, and out of everything that gets persisted — but it is not containment
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -23,6 +24,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from .errors import RefusalCode, refuse
 
@@ -140,12 +142,37 @@ def read_secrets(fd: int) -> dict[str, str]:
     return dict(document)
 
 
+def _spellings(value: str) -> set[str]:
+    """Include common diagnostic and transport spellings of a credential."""
+
+    if len(value) < 4:
+        # A short transformed substring is too common in unrelated output.
+        return {value}
+    raw = value.encode("utf-8", "surrogatepass")
+    variants = {
+        value,
+        value[::-1],
+        repr(value)[1:-1],
+        repr(raw)[2:-1],
+        quote(raw),
+        quote(raw, safe=""),
+        quote_plus(raw),
+    }
+    for encoded in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+        text = encoded.decode("ascii")
+        variants.update((text, text.rstrip("=")))
+    return variants
+
+
 class Redactor:
     """Scrubs known credential material out of anything about to be persisted."""
 
     def __init__(self, secrets: SecretBundle) -> None:
         # Longest first, so an overlapping shorter value cannot leave a tail.
-        self._values = sorted({value for value in secrets.values() if value}, key=len, reverse=True)
+        self._forms = {value: _spellings(value) for value in secrets.values() if value}
+        self._values = sorted(
+            {form for forms in self._forms.values() for form in forms}, key=len, reverse=True
+        )
 
     def text(self, value: str) -> str:
         for secret in self._values:
@@ -185,11 +212,13 @@ class Redactor:
         because it reads as coverage.
         """
 
-        found: list[str] = []
-        for secret in self._values:
-            if self._contains(value, secret):
-                found.append(secret)
-        return found
+        # Keep reporting the original material to the ref lookup, even when
+        # the representation that survived was encoded.
+        return [
+            secret
+            for secret, forms in self._forms.items()
+            if any(self._contains(value, form) for form in forms)
+        ]
 
     def _contains(self, value: Any, secret: str) -> bool:
         if isinstance(value, str):
