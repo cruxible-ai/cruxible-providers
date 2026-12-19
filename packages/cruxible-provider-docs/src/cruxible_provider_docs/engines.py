@@ -31,6 +31,7 @@ from typing import Any, Protocol
 from cruxible_provider_runtime.errors import decline
 
 from .documents import ENGINE_UNAVAILABLE, PROVIDER_DECLINED, document_suffix
+from .recordings import MAX_DOCUMENT_BYTES
 
 __all__ = [
     "DoclingMarkdownEngine",
@@ -174,6 +175,9 @@ def _csv_to_markdown(text: str, *, delimiter: str) -> str:
     return "\n".join(output) + "\n"
 
 
+MAX_DOCUMENT_PAGES = 256
+
+
 class DoclingMarkdownEngine:
     """Document conversion with Docling. Requires the ``docling`` extra."""
 
@@ -182,8 +186,15 @@ class DoclingMarkdownEngine:
     def convert(self, data: bytes, *, filename: str, media_type: str) -> MarkdownResult:
         del media_type
         try:
-            from docling.datamodel.base_models import DocumentStream
-            from docling.document_converter import DocumentConverter
+            from docling.datamodel.base_models import DocumentStream, InputFormat
+            from docling.datamodel.pipeline_options import PdfPipelineOptions
+            from docling.datamodel.settings import settings
+            from docling.document_converter import (
+                DocumentConverter,
+                ImageFormatOption,
+                PdfFormatOption,
+            )
+            from docling.exceptions import ConversionError
         except ImportError as exc:
             raise decline(
                 ENGINE_UNAVAILABLE,
@@ -199,7 +210,33 @@ class DoclingMarkdownEngine:
         # temporary file would put it on a disk nobody asked about, and the
         # provider environment is not a security boundary.
         stream = DocumentStream(name=filename, stream=BytesIO(data))
-        result = DocumentConverter().convert(stream)
+        # Use the operator's model directory or the docling-tools download
+        # location. A missing local model must not trigger a first-use download.
+        models = settings.artifacts_path or settings.cache_dir / "models"
+        options = PdfPipelineOptions(
+            enable_remote_services=False, allow_external_plugins=False, artifacts_path=models
+        )
+        converter = DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(pipeline_options=options),
+                InputFormat.IMAGE: ImageFormatOption(pipeline_options=options),
+            }
+        )
+        try:
+            result = converter.convert(
+                stream, max_file_size=MAX_DOCUMENT_BYTES, max_num_pages=MAX_DOCUMENT_PAGES
+            )
+        except ConversionError as exc:
+            raise decline(PROVIDER_DECLINED, "Docling could not convert this document") from exc
+        except RuntimeError as exc:
+            if models.is_dir():
+                raise
+            raise decline(
+                ENGINE_UNAVAILABLE,
+                "Docling needs local models",
+                required_extra="docling",
+                engine=self.name,
+            ) from exc
         document = result.document
         pages = getattr(document, "pages", None)
         return MarkdownResult(

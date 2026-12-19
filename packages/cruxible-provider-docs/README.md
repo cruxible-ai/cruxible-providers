@@ -152,6 +152,10 @@ tables may contain up to 10,000 rows, 256 columns and 250,000 cells after
 padding. A record may contain up to 131,072 characters including line endings.
 The adapter escapes pipes and renders line breaks inside cells as `<br>`.
 
+Docling accepts up to 256 pages and uses local PDF and image models. Stage
+them with `docling-tools models download` or set `DOCLING_ARTIFACTS_PATH` to
+the operator's model directory.
+
 ## Running the tests
 
 ```sh
