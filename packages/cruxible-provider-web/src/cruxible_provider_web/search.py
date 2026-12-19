@@ -43,6 +43,7 @@ from cruxible_provider_runtime.egress import (
 from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
+from .addresses import require_http_url
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
 from .http import ClientFactory, default_client_factory, valid_credential_value
 from .operations import PROVIDER_DECLINED, SEARCH_OPERATION, UNDECLARED_INSTANCE
@@ -159,7 +160,7 @@ class SearxngSearch:
                 PROVIDER_DECLINED,
                 "search.web needs an instance_url coordinate naming the configured instance",
             )
-        origin = normalize_endpoint(instance)
+        origin = normalize_endpoint(require_http_url(instance))
         declared, dynamic = partition_declared(context.declared_endpoints)
         if origin not in declared and DYNAMIC_TARGET_FROM_CONFIGURATION not in dynamic:
             raise decline(

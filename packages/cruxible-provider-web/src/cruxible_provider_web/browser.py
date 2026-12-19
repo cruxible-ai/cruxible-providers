@@ -174,9 +174,6 @@ def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None
         if refusal is not None:
             return False
         try:
-            parts = urlsplit(url)
-            if parts.scheme not in {"http", "https"} or parts.username is not None:
-                raise decline(PROVIDER_DECLINED, "unsupported browser request URL")
             guard.vet(url)
             return True
         except Declined as exc:

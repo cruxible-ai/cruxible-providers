@@ -370,3 +370,41 @@ def test_transport_headers_cannot_carry_a_credential(name: str) -> None:
     )
     assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
     assert not client.urls
+
+
+@pytest.mark.parametrize(
+    "operation", ["web.fetch", "web.fetch.pages", "web.render.dom", "search.web"]
+)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://marker@example.test",
+        "http://:marker@example.test",
+        "http://[marker",
+        "https://example.test:marker",
+    ],
+)
+def test_invalid_and_userinfo_urls_are_never_echoed_or_contacted(operation: str, url: str) -> None:
+    from cruxible_provider_web.dom import WebRenderDom
+    from cruxible_provider_web.pages import WebFetchPages
+
+    recorder = EgressRecorder()
+    adapter = {
+        "web.fetch": WebFetch,
+        "web.fetch.pages": WebFetchPages,
+        "web.render.dom": WebRenderDom,
+        "search.web": SearxngSearch,
+    }[operation]()
+    result = adapter(
+        _context(
+            operation,
+            input={"query": "test"}
+            if operation == "search.web"
+            else {"url": url, "page_param": "id"},
+            coordinates={"instance_url": url},
+            egress=recorder,
+        )
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "marker" not in repr(result)
+    assert recorder.observed() == []

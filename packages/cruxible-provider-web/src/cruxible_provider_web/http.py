@@ -45,7 +45,7 @@ import httpx
 from cruxible_provider_runtime.egress import EgressRecorder, normalize_endpoint
 from cruxible_provider_runtime.errors import decline
 
-from .addresses import AddressGuard, Resolver
+from .addresses import AddressGuard, Resolver, require_http_url
 from .operations import (
     CROSS_ORIGIN_CREDENTIALED_REDIRECT,
     PROVIDER_DECLINED,
@@ -186,14 +186,21 @@ class RecordingClient:
         """
 
         carried = dict(headers or {})
-        target = url
+        target = require_http_url(url)
         for _ in range(MAX_REDIRECTS + 1):
             self.vet(target)
-            with self._client.stream("GET", target, headers=carried) as response:
-                location = response.headers.get("location")
-                if response.status_code not in REDIRECT_STATUSES or not location:
-                    return self._read(response, cap_bytes)
-                response.close()
+            try:
+                with self._client.stream("GET", target, headers=carried) as response:
+                    location = response.headers.get("location")
+                    if response.status_code not in REDIRECT_STATUSES or not location:
+                        return self._read(response, cap_bytes)
+            except httpx.InvalidURL as exc:
+                raise decline(PROVIDER_DECLINED, "invalid HTTP URL") from exc
+            except httpx.RemoteProtocolError as exc:
+                # httpx parses Location even with follow_redirects=False.
+                if not isinstance(exc.__context__, httpx.InvalidURL):
+                    raise
+                raise decline(PROVIDER_DECLINED, "invalid redirect URL") from exc
             # Outside the `with`: the hop is decided on what the origin said, and
             # the connection it said it on is of no further use.
             target = _next_hop(str(response.url), location, credentialed=bool(carried))
@@ -285,14 +292,21 @@ def _next_hop(current: str, location: str, *, credentialed: bool) -> str:
     nothing. httpx makes the same exception, for the same reason.
     """
 
-    destination = str(httpx.URL(current).join(location))
-    if urlsplit(destination).scheme not in {"http", "https"}:
+    try:
+        destination = str(httpx.URL(current).join(location))
+        parts = urlsplit(destination)
+        if parts.username is not None or parts.password is not None:
+            raise decline(PROVIDER_DECLINED, "redirect URLs cannot contain userinfo")
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise decline(PROVIDER_DECLINED, "invalid redirect URL") from exc
+    if parts.scheme not in {"http", "https"}:
         raise decline(
             UNSUPPORTED_REDIRECT_SCHEME,
             "the origin redirected to a scheme this adapter does not retrieve",
             url=current,
             redirect_to=destination,
         )
+    require_http_url(destination)
     if credentialed and _crosses_origin(current, destination):
         raise decline(
             CROSS_ORIGIN_CREDENTIALED_REDIRECT,

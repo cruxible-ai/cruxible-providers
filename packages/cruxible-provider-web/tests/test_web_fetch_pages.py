@@ -432,3 +432,15 @@ def test_the_registration_serves_pages_as_a_fetch() -> None:
     operation = load_registration(PACKAGE_ROOT).operation("web.fetch.pages")
     assert operation.effect == "external_read"
     assert operation.entrypoint == "cruxible_provider_web.pages:WebFetchPages"
+
+
+def test_an_invalid_page_url_is_a_page_failure() -> None:
+    def factory(*args: Any, **kwargs: Any) -> RecordingClient:
+        raise httpx.InvalidURL("invalid page URL")
+
+    result = WebFetchPages(client_factory=factory)(
+        _context(
+            "web.fetch.pages", input={"url": EPSS, "page_param": "cve", "query": _query(["one"])}
+        )
+    )
+    assert result.error is not None and result.error.kind == "InvalidURL"

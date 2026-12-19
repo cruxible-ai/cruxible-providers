@@ -32,13 +32,13 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
 
 from cruxible_provider_runtime.acquisition import external_capture_result
 from cruxible_provider_runtime.egress import EgressRecorder
 from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
+from .addresses import require_http_url
 from .browser import PageRenderer, PlaywrightRenderer, RenderedPage
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
 from .fetch import DEFAULT_MAX_BYTES, MAX_RESPONSE_BYTES, page_weight_class
@@ -156,13 +156,7 @@ class WebRenderDom:
 
 def _parse(context: ProviderRunContext) -> tuple[str, str, int]:
     payload = context.input
-    url = payload.get("url")
-    if not isinstance(url, str) or urlsplit(url).scheme.lower() not in {"http", "https"}:
-        raise decline(
-            PROVIDER_DECLINED,
-            "web.render.dom needs an http or https url",
-            **({"url": url} if isinstance(url, str) else {}),
-        )
+    url = require_http_url(payload.get("url"))
     logical_source = payload.get("logical_source", "web.rendered")
     if not isinstance(logical_source, str) or not re.fullmatch(
         r"[a-z][a-z0-9_.-]{0,255}", logical_source

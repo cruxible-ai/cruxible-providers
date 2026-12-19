@@ -232,3 +232,16 @@ def test_a_chain_that_never_settles_refuses_instead_of_running_forever() -> None
 
     assert exc.value.code == REDIRECT_LIMIT
     assert len(origins.seen) == MAX_REDIRECTS + 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["https://marker:marker@b.example/doc", "//marker@a.example/doc", "https://b.example:marker/"],
+)
+def test_invalid_redirects_and_userinfo_are_refused_without_echoing(location: str) -> None:
+    origins = _Origins({"a.example": _redirect(location)})
+    with _client(origins, EgressRecorder()) as client, pytest.raises(Declined) as exc:
+        client.get(FIRST, cap_bytes=CAP_BYTES)
+    assert exc.value.code == "provider_declined"
+    assert "marker" not in repr(exc.value.refusal)
+    assert len(origins.seen) == 1

@@ -49,6 +49,7 @@ from cruxible_provider_runtime.acquisition import external_capture_result
 from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
+from .addresses import require_http_url
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
 from .http import (
     ClientFactory,
@@ -358,15 +359,7 @@ class FetchRequest:
                 PROVIDER_DECLINED,
                 "logical_source must be a logical name, not a locator",
             )
-        url = payload.get("url")
-        if not isinstance(url, str) or urlsplit(url).scheme not in {"http", "https"}:
-            # The detail names the url only when there is one: an optional
-            # detail field is an absent key, never null.
-            raise decline(
-                PROVIDER_DECLINED,
-                "web.fetch needs an http or https url",
-                **({"url": url} if isinstance(url, str) else {}),
-            )
+        url = require_http_url(payload.get("url"))
         query = _query(payload["query"], page_param=page_param) if "query" in payload else []
         _refuse_parameter_collisions(url, query)
         if page_param is None:
