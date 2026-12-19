@@ -65,6 +65,7 @@ __all__ = [
     "default_client_factory",
     "guarded_client_factory",
     "packaged_recording_transport",
+    "valid_credential_value",
 ]
 
 
@@ -89,6 +90,12 @@ two URLs differing by a session parameter are the same place.
 """
 
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def valid_credential_value(value: str) -> bool:
+    """Reject values the HTTP stack could echo in a header validation error."""
+
+    return bool(value) and value.isascii() and value.isprintable() and value == value.strip()
 
 
 class ResponseTooLarge(Exception):

@@ -50,7 +50,13 @@ from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
-from .http import ClientFactory, HttpResponse, ResponseTooLarge, guarded_client_factory
+from .http import (
+    ClientFactory,
+    HttpResponse,
+    ResponseTooLarge,
+    guarded_client_factory,
+    valid_credential_value,
+)
 from .operations import CREDENTIAL_UNAVAILABLE, FETCH_OPERATION, PROVIDER_DECLINED
 
 __all__ = [
@@ -79,6 +85,24 @@ MAX_URL_LENGTH = 8192
 """The longest request URL this adapter builds; many origins refuse longer ones."""
 _QUERY_SAFE = "-._~!$'()*,;:@/?"
 """RFC 3986 query characters kept literal; ``&``, ``=``, ``+`` and ``#`` are encoded."""
+
+
+_FORBIDDEN_CREDENTIAL_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "accept-encoding",
+    }
+)
 
 
 def encoded_name(name: str) -> str:
@@ -368,6 +392,13 @@ class FetchRequest:
         expected_format = payload.get("expected_format", "auto")
         if expected_format not in {"auto", "html", "json", "csv", "text", "bytes"}:
             raise decline(PROVIDER_DECLINED, "unsupported expected_format")
+        header = payload.get("credential_header", "authorization")
+        if (
+            not isinstance(header, str)
+            or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", header)
+            or header.lower() in _FORBIDDEN_CREDENTIAL_HEADERS
+        ):
+            raise decline(PROVIDER_DECLINED, "unsupported credential_header")
         headers: dict[str, str] = {}
         # Core delivers a Line binding by slot name. An explicit legacy ref
         # still selects only that ref, never a different delivered credential.
@@ -384,13 +415,10 @@ class FetchRequest:
                     f"the run names credential {credential_ref!r} and it was not delivered",
                     ref=credential_ref,
                 )
-            header = payload.get("credential_header", "authorization")
-            if not isinstance(header, str) or not re.fullmatch(
-                r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", header
-            ):
-                raise decline(PROVIDER_DECLINED, "credential_header must be a string")
-            if "\r" in material or "\n" in material:
-                raise decline(PROVIDER_DECLINED, "credential must be a single header value")
+            if not valid_credential_value(material):
+                raise decline(
+                    PROVIDER_DECLINED, "credential must be a printable ASCII header value"
+                )
             headers[header] = material
 
         return cls(

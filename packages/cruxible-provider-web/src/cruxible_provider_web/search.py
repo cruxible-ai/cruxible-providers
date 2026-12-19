@@ -44,7 +44,7 @@ from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
-from .http import ClientFactory, default_client_factory
+from .http import ClientFactory, default_client_factory, valid_credential_value
 from .operations import PROVIDER_DECLINED, SEARCH_OPERATION, UNDECLARED_INSTANCE
 
 __all__ = ["CREDENTIAL_REF", "TIME_RANGES", "SearxngSearch"]
@@ -89,6 +89,10 @@ class SearxngSearch:
             CREDENTIAL_REF, context.secrets.get("search.web.instance_credential")
         )
         if credential is not None:
+            if not valid_credential_value(credential):
+                return ProviderResult.refused(
+                    PROVIDER_DECLINED, "credential must be a printable ASCII header value"
+                )
             headers["authorization"] = credential
 
         request_url = f"{instance}/search?{urlencode(parameters)}"

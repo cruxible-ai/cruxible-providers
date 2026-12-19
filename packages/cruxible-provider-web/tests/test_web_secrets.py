@@ -312,3 +312,61 @@ def test_search_prefers_the_canonical_slot_and_accepts_legacy_delivery(new_slot:
     )
     assert result.status == "ok"
     assert client.headers == [{"authorization": CREDENTIAL if new_slot else "legacy"}]
+
+
+@pytest.mark.parametrize("character", ["\x00", "\n", "\r", "\t", "\x1f", "\x7f", "é"])
+@pytest.mark.parametrize("operation", ["web.fetch", "search.web"])
+def test_invalid_header_values_are_declined_before_the_client(
+    character: str, operation: str
+) -> None:
+    def unused(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("an invalid value reached the HTTP client")
+
+    material = f"test-marker{character}suffix"
+    if operation == "web.fetch":
+        result = WebFetch(client_factory=unused)(
+            _context(
+                operation, input={"url": "https://example.test/"}, secrets={"credential": material}
+            )
+        )
+    else:
+        result = SearxngSearch(client_factory=unused)(
+            _context(
+                operation,
+                input={"query": "test"},
+                coordinates={"instance_url": "https://instance.example"},
+                secrets={CREDENTIAL_REF: material},
+            )
+        )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "test-marker" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HOST",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Keep-Alive",
+        "Upgrade",
+        "TE",
+        "Trailer",
+        "Proxy-Connection",
+        "Proxy-Authenticate",
+        "Proxy-Authorization",
+        "Accept-Encoding",
+    ],
+)
+def test_transport_headers_cannot_carry_a_credential(name: str) -> None:
+    client = _CapturingClient("{}", "application/json")
+    result = WebFetch(client_factory=lambda *args, **kwargs: client)(
+        _context(
+            "web.fetch",
+            input={"url": "https://example.test/resource", "credential_header": name},
+            secrets={"credential": CREDENTIAL},
+        )
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert not client.urls
