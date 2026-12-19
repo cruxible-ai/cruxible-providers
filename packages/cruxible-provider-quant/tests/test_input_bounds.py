@@ -77,3 +77,41 @@ def test_splink_uses_a_private_in_memory_connection(
     assert settings == [(False,)]
     assert result.output is not None and result.output["review_required"]
     assert result.output["candidate_pair_count"] == (1 if fields else 6)
+
+
+@pytest.mark.parametrize("rows", ["abc", [1, 2], [[1, 2]], [{"x": 1}, None]])
+def test_reduce_requires_row_objects(rows: Any) -> None:
+    _invalid("calc.reduce", {**_payload("quant-reduce-small"), "rows": rows})
+
+
+def test_reduce_accepts_the_fixture_rows() -> None:
+    result = call_entrypoint("calc.reduce", _payload("quant-reduce-small"))
+    assert result.status == "ok", result
+
+
+def test_calibration_limits_generated_and_explicit_bins() -> None:
+    from cruxible_provider_quant.calibrate import MAX_BIN_COUNT
+
+    payload = _payload("quant-calibrate-balanced")
+    _invalid("calc.calibrate", {**payload, "bin_count": MAX_BIN_COUNT + 1})
+    _invalid("calc.calibrate", {**payload, "bin_edges": list(range(MAX_BIN_COUNT + 2))})
+    result = call_entrypoint("calc.calibrate", {**payload, "bin_count": MAX_BIN_COUNT})
+    assert result.output is not None
+    assert len(result.output["reliability_bins"]) == MAX_BIN_COUNT
+
+
+@pytest.mark.parametrize(
+    "operation,fixture",
+    [("ts.forecast", "quant-forecast-short-counts"), ("ts.anomaly", "quant-anomaly-counts")],
+)
+def test_season_limit_precedes_fitting_and_sample_length_checks(
+    operation: str, fixture: str
+) -> None:
+    from cruxible_provider_quant.refusals import INSUFFICIENT_SERIES_LENGTH
+    from cruxible_provider_quant.series import MAX_SEASON_LENGTH
+
+    payload = _payload(fixture)
+    for period in (MAX_SEASON_LENGTH + 1, [MAX_SEASON_LENGTH + 1]):
+        _invalid(operation, {**payload, "season_length": period})
+    result = call_entrypoint(operation, {**payload, "season_length": MAX_SEASON_LENGTH})
+    assert result.refusal is not None and result.refusal.code == INSUFFICIENT_SERIES_LENGTH

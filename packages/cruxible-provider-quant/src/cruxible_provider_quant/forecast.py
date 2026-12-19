@@ -50,7 +50,7 @@ from .refusals import (
     UNKNOWN_METHOD,
     decline,
 )
-from .series import Series, parse_series
+from .series import MAX_SEASON_LENGTH, Series, parse_series
 
 __all__ = ["DEFAULT_INTERVAL_LEVELS", "MODELS", "Forecast"]
 
@@ -140,10 +140,14 @@ class Forecast:
                     season_length=list(declared),
                 )
             declared = declared[0]
-        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 1:
+        if (
+            isinstance(declared, bool)
+            or not isinstance(declared, int)
+            or not 1 <= declared <= MAX_SEASON_LENGTH
+        ):
             return decline(
                 INVALID_PARAMETER,
-                "season_length must be an integer of at least 1",
+                f"season_length must be an integer between 1 and {MAX_SEASON_LENGTH}",
                 season_length=payload.get("season_length"),
             )
         return declared

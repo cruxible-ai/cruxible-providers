@@ -46,6 +46,7 @@ from .refusals import (
 __all__ = ["DEFAULT_BIN_COUNT", "Calibrate"]
 
 DEFAULT_BIN_COUNT = 10
+MAX_BIN_COUNT = 1000
 
 
 class Calibrate:
@@ -165,9 +166,12 @@ class Calibrate:
             if (
                 not isinstance(declared, Sequence)
                 or isinstance(declared, str | bytes)
-                or len(declared) < 2
+                or not 2 <= len(declared) <= MAX_BIN_COUNT + 1
             ):
-                return decline(INVALID_PARAMETER, "bin_edges must list at least two edges")
+                return decline(
+                    INVALID_PARAMETER,
+                    f"bin_edges must list between 2 and {MAX_BIN_COUNT + 1} edges",
+                )
             edges = []
             for edge in declared:
                 if isinstance(edge, bool) or not isinstance(edge, int | float):
@@ -198,10 +202,10 @@ class Calibrate:
                 )
             return edges
         count = payload.get("bin_count", DEFAULT_BIN_COUNT)
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_BIN_COUNT:
             return decline(
                 INVALID_PARAMETER,
-                "bin_count must be an integer of at least 1",
+                f"bin_count must be an integer between 1 and {MAX_BIN_COUNT}",
                 bin_count=count,
             )
         return [position / count for position in range(count + 1)]

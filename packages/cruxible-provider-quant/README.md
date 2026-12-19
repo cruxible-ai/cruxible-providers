@@ -104,6 +104,10 @@ underscores, starting with a letter or underscore. Unblocked matching is
 limited to 256 records (32,640 pairs). Splink runs on an in-memory DuckDB
 connection with external access disabled.
 
+Calibration accepts up to 1,000 bins, including bins specified by explicit
+edges. Forecasts and STL decomposition accept seasonal periods up to 366
+observations. Reductions require a nonempty list of row objects.
+
 ## Determinism and tolerances
 
 Every engine here is deterministic given a fixed input, and no implementation
