@@ -257,6 +257,11 @@ class _RenderRequest:
         ):
             raise decline(PROVIDER_DECLINED, "max_bytes must be between 1 and 33554432")
         source = payload.get("source")
+        # max_bytes limits the derived output. The input can be larger, up
+        # to the fetch ceiling. Reject oversized transport before decoding.
+        encoded = source.get("content_base64") if isinstance(source, Mapping) else None
+        if isinstance(encoded, str) and len(encoded) > 4 * ((MAX_RESPONSE_BYTES + 2) // 3):
+            raise decline(PROVIDER_DECLINED, "the source exceeds the HTML input limit")
         try:
             document, coordinate, coordinate_type = capture_input(source)
             observed_at = capture_observed_at(source)
@@ -264,6 +269,8 @@ class _RenderRequest:
             raise decline(
                 PROVIDER_DECLINED, f"web.render needs the fetched Capture as source: {exc}"
             ) from exc
+        if len(document) > MAX_RESPONSE_BYTES:
+            raise decline(PROVIDER_DECLINED, "the source exceeds the HTML input limit")
         if coordinate_type != COORDINATE_TYPE or not isinstance(coordinate, Mapping):
             raise decline(PROVIDER_DECLINED, "the source is not an HTTP Capture")
         if not all(

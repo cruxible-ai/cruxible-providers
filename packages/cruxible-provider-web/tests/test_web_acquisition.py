@@ -91,3 +91,25 @@ def test_header_credentials_are_typed_and_travel_only_as_a_header():
         )
         assert refused.status == "refused"
     assert len(client.urls) == 1
+
+
+@pytest.mark.parametrize("operation", ["web.fetch", "search.web"])
+def test_excessive_json_nesting_is_a_format_failure(operation, monkeypatch):
+    from unittest.mock import Mock
+
+    from cruxible_provider_web import fetch, search
+    from cruxible_provider_web.search import SearxngSearch
+
+    parser = Mock()
+    parser.loads.side_effect = RecursionError
+    monkeypatch.setattr(fetch if operation == "web.fetch" else search, "json", parser)
+    client = _CapturingClient("[]", "application/json")
+    adapter = WebFetch if operation == "web.fetch" else SearxngSearch
+    payload = {"url": "https://example.test"} if operation == "web.fetch" else {"query": "test"}
+    result = adapter(client_factory=lambda *args, **kwargs: client)(
+        _context(operation, input=payload, coordinates={"instance_url": "https://instance.example"})
+    )
+    assert result.error is not None
+    assert result.error.kind == (
+        "ResponseFormat" if operation == "web.fetch" else "MalformedInstanceResponse"
+    )

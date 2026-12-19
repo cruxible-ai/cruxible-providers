@@ -124,7 +124,7 @@ class SearxngSearch:
             )
         try:
             document = json.loads(response.body)
-        except ValueError:
+        except (ValueError, RecursionError):
             # The overwhelmingly common cause, and worth naming: a SearXNG
             # instance with the json format disabled answers 200 with HTML.
             return ProviderResult.failed(

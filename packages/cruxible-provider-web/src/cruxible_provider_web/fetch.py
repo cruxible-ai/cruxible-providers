@@ -234,6 +234,8 @@ def exchange(
         )
     try:
         request.validate_format(response)
+    except RecursionError:
+        return ProviderResult.failed("ResponseFormat", "the JSON response is nested too deeply")
     except (ValueError, UnicodeError, csv.Error) as exc:
         return ProviderResult.failed("ResponseFormat", str(exc))
     return response

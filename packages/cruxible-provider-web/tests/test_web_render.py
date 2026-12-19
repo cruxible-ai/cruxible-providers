@@ -250,3 +250,24 @@ def test_a_derived_document_heavier_than_max_bytes_is_declined() -> None:
         "cap_bytes": 16,
         "observed_weight": "light",
     }
+
+
+@pytest.mark.parametrize("size", [8, 10])
+def test_oversized_source_is_declined_before_html_parsing(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    from cruxible_provider_web import render
+
+    # 7 and 8 bytes occupy the same number of base64 groups.
+    monkeypatch.setattr(render, "MAX_RESPONSE_BYTES", 7)
+    if size == 10:
+        monkeypatch.setattr(
+            render, "capture_input", lambda _: pytest.fail("decoded oversized input")
+        )
+    extractor = _Extractor()
+    result = WebRender(extractor=extractor)(
+        _context({"form": "json", "source": _source(b"x" * size), "max_bytes": 7})
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "HTML input limit" in result.refusal.message
+    assert not extractor.read
