@@ -18,6 +18,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from cruxible_provider_runtime.egress import EgressRecorder
@@ -173,6 +174,9 @@ class _FakePage:
         url_after: str | None = None,
         while_read: Callable[[_FakePage], None] | None = None,
     ) -> None:
+        self.context = self
+        self.session = Mock()
+        self.routes: list[Mock] = []
         self._html = html
         self._contacts = list(contacts)
         self._handlers: dict[str, list[Callable[[Any], None]]] = {}
@@ -186,6 +190,23 @@ class _FakePage:
         self._while_read = while_read
         self.url = "about:blank"
         self.order: list[str] = []
+
+    def route(self, pattern: str, handler: Callable[[Any], None]) -> None:
+        assert pattern == "**/*"
+        self._route = handler
+
+    def route_web_socket(self, pattern: str, handler: Callable[[Any], None]) -> None:
+        assert pattern == "**/*"
+        self._socket = handler
+
+    def new_cdp_session(self, page: _FakePage) -> Mock:
+        assert page is self
+        return self.session
+
+    def evaluate(self, expression: str, arg: int) -> str | None:
+        assert "TextEncoder" in expression
+        html = self.content()
+        return html if len(html.encode()) <= arg else None
 
     def on(self, event: str, handler: Callable[[Any], None]) -> None:
         if event not in PLAYWRIGHT_PAGE_EVENTS:
@@ -202,7 +223,18 @@ class _FakePage:
         self.order.append("goto")
         self.url = url
         for event, contacted in [("request", url), *self._contacts]:
-            self.emit(event, _Event(contacted))
+            if event == "request" and not contacted.startswith("data:"):
+                route = Mock()
+                route.request.url = contacted
+                self.routes.append(route)
+                self._route(route)
+                if route.abort.called:
+                    continue
+                route.continue_.assert_called_once()
+            if event == "response":
+                self.emit(event, _FakeResponse(contacted, 200, request=_FakeRequest(False)))
+            else:
+                self.emit(event, _Event(contacted))
         for document in self._documents:
             self.emit("response", document)
             if document.request.navigation and document.request.frame.parent_frame is None:
@@ -226,7 +258,9 @@ class _PageRenderer:
         self._page = page
         self._guard = guard or _guard()
 
-    def render(self, url: str, *, timeout_seconds: float, recorder: EgressRecorder) -> RenderedPage:
+    def render(
+        self, url: str, *, timeout_seconds: float, recorder: EgressRecorder, max_bytes: int
+    ) -> RenderedPage:
         return drive_page(
             self._page,
             url,
@@ -234,6 +268,7 @@ class _PageRenderer:
             recorder=recorder,
             engine=self.name,
             guard=self._guard,
+            max_bytes=max_bytes,
         )
 
 
@@ -447,7 +482,7 @@ def test_a_later_document_from_a_private_address_is_never_read() -> None:
         while_read=lambda page: read.append(page.url),
     )
     result, _ = _run(page)
-    _declined_unpaired(result)
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
     assert read == []
 
 
@@ -546,11 +581,7 @@ def test_a_navigation_without_a_response_assembled_nothing_to_capture() -> None:
 
 # -- the private-address guard ----------------------------------------------
 #
-# A browser opens its own sockets, so the guard is applied where this adapter
-# can apply it: to the URL the run names, before the browser goes there, and to
-# the address the browser reports for the main-frame response it returns. What
-# the browser contacts in between is recorded and not vetted; these tests pin
-# down both halves of that statement.
+# Check the request before sending and the serving address before capture.
 
 
 @pytest.mark.parametrize(
@@ -655,18 +686,70 @@ def test_a_main_frame_without_a_readable_server_address_is_declined(served: str 
     assert result.refusal.detail == {"url": REQUESTED, "engine": "playwright"}
 
 
-def test_what_the_browser_contacts_in_between_is_recorded_not_vetted() -> None:
-    """The stated limit of the browser path, held so a reader cannot over-read it.
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [
+        ("http://10.0.0.7/internal.js", PRIVATE_OR_INTERNAL_ADDRESS),
+        ("file:///resource", PROVIDER_DECLINED),
+        ("https://user@example.com/", PROVIDER_DECLINED),
+    ],
+)
+def test_unapproved_subresources_are_aborted(target: str, code: str) -> None:
+    page = _page(contacts=[("request", target)])
+    result, _ = _run(page)
+    assert result.refusal is not None and result.refusal.code == code
+    page.routes[-1].abort.assert_called_once_with("blockedbyclient")
+    page.routes[-1].continue_.assert_not_called()
+    assert result.output is None
 
-    A subresource on a private address is not refused: the browser sends it
-    itself. It is recorded, and the page served from a public address is
-    captured.
-    """
 
-    page = _page(contacts=[("request", "http://10.0.0.7/internal.js")])
-    result, recorder = _run(page)
-    assert result.status == "ok", result
-    assert "http://10.0.0.7" in recorder.observed()
+@pytest.mark.parametrize("kind", ["redirect", "iframe", "fetch", "during-read"])
+def test_every_response_must_have_a_public_peer(kind: str) -> None:
+    served = _FakeResponse(SETTLED, 200)
+    other = _FakeResponse(
+        SETTLED,
+        302 if kind == "redirect" else 200,
+        server_address="10.0.0.7",
+        request=_FakeRequest(
+            navigation=kind in {"redirect", "iframe"},
+            frame=_FakeFrame(MAIN_FRAME) if kind == "iframe" else MAIN_FRAME,
+        ),
+    )
+    page = _page(
+        response=served,
+        documents=[served] if kind == "during-read" else [other, served],
+        while_read=lambda page: page.emit("response", other) if kind == "during-read" else None,
+    )
+    result, _ = _run(page)
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+    assert result.output is None
+
+
+def test_browser_refuses_a_rebound_request_before_continuing_it() -> None:
+    answers = iter([(PUBLIC_V4,), (PUBLIC_V4,), ("10.0.0.7",)])
+    guard = AddressGuard(lambda host, port: next(answers))
+    page = _page(contacts=[("request", REQUESTED)])
+    result = WebRenderDom(renderer=_PageRenderer(page, guard))(_context())
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+    page.routes[-1].abort.assert_called_once()
+
+
+def test_websocket_route_does_not_connect() -> None:
+    page = _page()
+    result, _ = _run(page)
+    assert result.status == "ok"
+    socket = Mock()
+    page._socket(socket)
+    socket.connect_to_server.assert_not_called()
+
+
+def test_render_budget_reaches_the_browser_before_html_transfer() -> None:
+    page = _page(html="é" * 10)
+    page.evaluate = Mock(wraps=page.evaluate)  # type: ignore[method-assign]
+    result, _ = _run(page, input={"url": REQUESTED, "max_bytes": 19})
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert page.evaluate.call_args.args[1] == 19
+    assert result.refusal.detail["cap_bytes"] == 19
 
 
 def test_the_production_renderer_carries_a_guard() -> None:
@@ -726,3 +809,25 @@ def test_a_dom_fetch_declines_what_it_cannot_fetch(input_: dict[str, Any]) -> No
     result, _ = _run(_page(), input=input_)
     assert result.status == "refused"
     assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+
+
+def test_browser_launch_ignores_proxies_and_blocks_service_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_web.browser import PlaywrightRenderer
+
+    module = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright", module)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module.sync_api)
+    for key in ("HTTP_PROXY", "https_proxy", "All_Proxy"):
+        monkeypatch.setenv(key, "http://proxy.example")
+    launch = module.sync_api.sync_playwright.return_value.__enter__.return_value.chromium.launch
+    browser = launch.return_value
+    browser.new_context.return_value.new_page.return_value = _page()
+    PlaywrightRenderer(guard=_guard()).render(
+        REQUESTED, timeout_seconds=5, recorder=EgressRecorder()
+    )
+    assert "--proxy-server=direct://" in launch.call_args.kwargs["args"]
+    assert not any(key.lower().endswith("_proxy") for key in launch.call_args.kwargs["env"])
+    assert browser.new_context.call_args.kwargs["service_workers"] == "block"
+    browser.close.assert_called_once()

@@ -52,10 +52,7 @@ ASSEMBLING_PAGE = """<!DOCTYPE html>
 
 PAGE = ASSEMBLING_PAGE.encode("utf-8")
 
-#: A page that opens a WebSocket back to the server that served it. The
-#: handshake fails (the server speaks only HTTP), and that does not matter: a
-#: browser reports the socket on the page's ``websocket`` event when it is
-#: created, which is the contact the recorder must hold.
+#: This attempted WebSocket must never reach the test server.
 STREAMING_PAGE = b"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Live gauges</title></head>
 <body><main><h1>Live gauges</h1></main>
@@ -81,7 +78,12 @@ SECOND_PAGE = b"""<!DOCTYPE html>
 
 
 @pytest.fixture()
-def page_url() -> Iterator[str]:
+def requests_seen() -> list[str]:
+    return []
+
+
+@pytest.fixture()
+def page_url(requests_seen: list[str]) -> Iterator[str]:
     """The assembling page, served from a loopback server for the test's duration.
 
     ``/stream`` on the same server is the page that opens a WebSocket, and
@@ -92,6 +94,12 @@ def page_url() -> Iterator[str]:
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            requests_seen.append(self.path)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("location", "/denied")
+                self.end_headers()
+                return
             body = bodies.get(self.path, PAGE)
             self.send_response(200)
             self.send_header("content-type", "text/html; charset=utf-8")
@@ -215,14 +223,39 @@ def test_the_contact_hooks_are_events_a_real_playwright_page_emits() -> None:
 
 
 @pytest.mark.usefixtures("browser_available")
-def test_a_websocket_a_real_page_opens_reaches_the_recorder(page_url: str) -> None:
-    """The browser-engine check of the ``websocket`` wiring, end to end."""
+def test_the_browser_does_not_connect_a_websocket(page_url: str, requests_seen: list[str]) -> None:
+    origin = page_url.removesuffix("/dashboard")
+    with pytest.raises(Declined, match="WebSocket"):
+        _render(f"{origin}/stream")
+    assert requests_seen == ["/stream"]
+
+
+@pytest.mark.usefixtures("browser_available")
+def test_the_browser_does_not_send_a_refused_redirect(
+    page_url: str, requests_seen: list[str]
+) -> None:
+    from cruxible_provider_runtime.errors import decline
+
+    class DenyRedirect(_LoopbackServed):
+        def vet(self, url: str) -> tuple[str, ...]:
+            if url.endswith("/denied"):
+                raise decline(PROVIDER_DECLINED, "test redirect refused")
+            return super().vet(url)
 
     origin = page_url.removesuffix("/dashboard")
-    recorder = EgressRecorder()
-    _render(f"{origin}/stream", recorder)
+    with pytest.raises(Declined, match="test redirect refused"):
+        PlaywrightRenderer(guard=DenyRedirect()).render(
+            f"{origin}/redirect", timeout_seconds=5, recorder=EgressRecorder()
+        )
+    assert requests_seen == ["/redirect"]
 
-    assert set(recorder.observed()) == {origin, origin.replace("http://", "ws://", 1)}
+
+@pytest.mark.usefixtures("browser_available")
+def test_the_browser_limits_the_dom_before_transfer(page_url: str) -> None:
+    with pytest.raises(Declined, match="max_bytes"):
+        PlaywrightRenderer(guard=_LoopbackServed()).render(
+            page_url, timeout_seconds=5, recorder=EgressRecorder(), max_bytes=16
+        )
 
 
 @pytest.mark.usefixtures("browser_available")

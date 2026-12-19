@@ -231,10 +231,10 @@ Things this repository does **not** claim:
 - `web.fetch` and `web.fetch.pages` retrieve URLs a run names, so they refuse
   loopback, private-network, link-local and other non-public targets on every
   hop and pin each connection to the address they checked. `web.render.dom`
-  checks the URL the run names and the address that served the page it returns,
-  but a browser opens its own connections: the redirects, subresources and
-  scripts a page pulls in between are recorded, not vetted. `search.web` is not
-  guarded; its instance is operator configuration. See the
+  checks browser requests, redirect targets and response addresses, and blocks
+  WebSockets and service workers. Chromium still resolves names itself, so
+  deployments need network isolation. `search.web` uses an operator-configured
+  instance, which may be private. See the
   [web package](packages/cruxible-provider-web#private-addresses).
 - `UvSyncBuilder`, the production local builder, needs a `uv` on the path, and a
   test that has one drives it end to end against a PEP 503 index under `file://`
