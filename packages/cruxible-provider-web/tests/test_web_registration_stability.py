@@ -154,3 +154,15 @@ def test_the_declared_extras_exist_in_the_distribution(
     available = set(pyproject["project"].get("optional-dependencies", {}))
     for implementation in manifest.implementations:
         assert set(implementation.requires_extras) <= available
+
+
+def test_only_the_three_credentialed_operations_declare_optional_secret_slots() -> None:
+    assert {
+        op.name: [(slot.name, slot.required) for slot in op.secrets]
+        for op in BUNDLE.operations
+        if op.secrets
+    } == {
+        "web.fetch": [("credential", False)],
+        "web.fetch.pages": [("credential", False)],
+        "search.web": [("instance_credential", False)],
+    }

@@ -369,7 +369,11 @@ class FetchRequest:
         if expected_format not in {"auto", "html", "json", "csv", "text", "bytes"}:
             raise decline(PROVIDER_DECLINED, "unsupported expected_format")
         headers: dict[str, str] = {}
-        credential_ref = payload.get("credential_ref")
+        # Core delivers a Line binding by slot name. An explicit legacy ref
+        # still selects only that ref, never a different delivered credential.
+        credential_ref = payload.get(
+            "credential_ref", "credential" if "credential" in context.secrets else None
+        )
         if credential_ref is not None:
             if not isinstance(credential_ref, str):
                 raise decline(PROVIDER_DECLINED, "credential_ref must be a string")

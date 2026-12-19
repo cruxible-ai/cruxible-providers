@@ -268,3 +268,47 @@ def test_the_browser_sends_the_same_user_agent() -> None:
 
     assert browser.USER_AGENT is http.USER_AGENT
     assert "cruxible-provider-web/0.5 " not in Path(browser.__file__).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("operation", ["web.fetch", "web.fetch.pages"])
+@pytest.mark.parametrize("ref", [None, "credential", "legacy.token", "absent"])
+def test_fetch_slot_and_explicit_ref_selection(operation: str, ref: str | None) -> None:
+    from cruxible_provider_web.pages import WebFetchPages
+
+    client = _CapturingClient("{}", "application/json")
+    adapter = WebFetch if operation == "web.fetch" else WebFetchPages
+    payload: dict[str, Any] = {"url": "https://example.test/data"}
+    if operation == "web.fetch.pages":
+        payload.update(page_param="id", query=[{"name": "id", "values": ["one"]}])
+    if ref is not None:
+        payload["credential_ref"] = ref
+    result = adapter(client_factory=lambda recorder, **kwargs: client)(
+        _context(
+            operation, input=payload, secrets={"credential": CREDENTIAL, "legacy.token": "old"}
+        )
+    )
+    if ref == "absent":
+        assert result.refusal is not None and result.refusal.code == CREDENTIAL_UNAVAILABLE
+        assert not client.urls
+    else:
+        assert result.status == "ok"
+        expected = "old" if ref == "legacy.token" else CREDENTIAL
+        assert client.headers == [{"authorization": expected}]
+
+
+@pytest.mark.parametrize("new_slot", [True, False])
+def test_search_prefers_the_canonical_slot_and_accepts_legacy_delivery(new_slot: bool) -> None:
+    client = _CapturingClient(INSTANCE_ANSWER, "application/json")
+    secrets = {"search.web.instance_credential": "legacy"}
+    if new_slot:
+        secrets["instance_credential"] = CREDENTIAL
+    result = SearxngSearch(client_factory=lambda recorder, **kwargs: client)(
+        _context(
+            "search.web",
+            input={"query": "tide gauge"},
+            coordinates={"instance_url": "https://instance.example"},
+            secrets=secrets,
+        )
+    )
+    assert result.status == "ok"
+    assert client.headers == [{"authorization": CREDENTIAL if new_slot else "legacy"}]

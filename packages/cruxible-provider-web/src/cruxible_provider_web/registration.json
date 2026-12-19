@@ -40,6 +40,13 @@
           "absorbable": false
         }
       },
+      "secrets": [
+        {
+          "name": "instance_credential",
+          "description": "Authorization header value for the configured SearXNG instance.",
+          "required": false
+        }
+      ],
       "entrypoint": "cruxible_provider_web.search:SearxngSearch"
     },
     {
@@ -81,6 +88,13 @@
           "absorbable": false
         }
       },
+      "secrets": [
+        {
+          "name": "credential",
+          "description": "Header value for the requested resource.",
+          "required": false
+        }
+      ],
       "entrypoint": "cruxible_provider_web.fetch:WebFetch"
     },
     {
@@ -122,6 +136,13 @@
           "absorbable": false
         }
       },
+      "secrets": [
+        {
+          "name": "credential",
+          "description": "Header value for each page of the requested resource.",
+          "required": false
+        }
+      ],
       "entrypoint": "cruxible_provider_web.pages:WebFetchPages"
     },
     {

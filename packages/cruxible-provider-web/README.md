@@ -191,8 +191,14 @@ commit: one page returns exactly what `web.fetch` would, and
 several are one `AllPagesFailed` error listing each.
 
 The operation's effect is `external_read`: it reads the world and mutates nothing.
-This still contacts external systems and records egress. `credential_header`
-selects a header for an admitted `credential_ref`.
+This still contacts external systems and records egress. The two fetch
+operations accept the optional Line secret slot `credential`. When bound,
+its value goes to the requested URL on the `Authorization` header by default.
+`credential_header` selects another header. An explicit `credential_ref`
+selects only the named value, including a legacy ref, and refuses if missing.
+Bind this slot only for requests whose target the credential may reach.
+`search.web` accepts the optional `instance_credential` slot for its configured
+instance and still recognizes the older `search.web.instance_credential` ref.
 
 No adapter mints a Capture. Each returns Capture wire in a result field plus trace; the executor
 carries both to the CaptureKind, which governs them. A provider that graded its

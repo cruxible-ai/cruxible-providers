@@ -49,7 +49,7 @@ from .operations import PROVIDER_DECLINED, SEARCH_OPERATION, UNDECLARED_INSTANCE
 
 __all__ = ["CREDENTIAL_REF", "TIME_RANGES", "SearxngSearch"]
 
-CREDENTIAL_REF = "search.web.instance_credential"
+CREDENTIAL_REF = "instance_credential"
 """The ref under which an instance credential is delivered, when there is one."""
 
 RESPONSE_CAP_BYTES = 4 * 1024 * 1024
@@ -85,7 +85,9 @@ class SearxngSearch:
             parameters["time_range"] = time_range
 
         headers = {}
-        credential = context.secrets.get(CREDENTIAL_REF)
+        credential = context.secrets.get(
+            CREDENTIAL_REF, context.secrets.get("search.web.instance_credential")
+        )
         if credential is not None:
             headers["authorization"] = credential
 
