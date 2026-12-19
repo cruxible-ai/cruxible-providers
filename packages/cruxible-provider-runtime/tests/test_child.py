@@ -444,3 +444,91 @@ def test_the_harness_still_observes_a_missing_secret_ref(provider_root: Path) ->
     assert envelope.refusal is not None
     assert envelope.refusal.code == RefusalCode.UNRESOLVED_SECRET_REF
     assert envelope.refusal.detail["refs"] == ["absent"]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_fixed_channel_is_closed_before_import(provider_root: Path, declared: bool) -> None:
+    """Exercise fd 3 in a fresh interpreter, leaving pytest's own descriptors alone."""
+
+    (provider_root / "channel_probe.py").write_text(
+        """
+import os
+from cruxible_provider_runtime.provider_api import ProviderResult
+
+try:
+    os.fstat(3)
+except OSError:
+    pass
+else:
+    raise RuntimeError("channel still open at import")
+
+class Probe:
+    operations = ("sample.echo",)
+    def __call__(self, context):
+        return ProviderResult.ok({"refs": sorted(context.secrets)})
+""",
+        encoding="utf-8",
+    )
+    document = _context("sample.echo", "Probe")
+    document["entrypoint"] = "channel_probe:Probe"
+    if declared:
+        document["secret_channel"] = {"fd": 3, "refs": [{"ref": "token"}]}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+from cruxible_provider_runtime import child
+read_fd, write_fd = os.pipe()
+os.write(write_fd, b'{"token":"test-channel-value"}')
+os.close(write_fd)
+if read_fd != 3:
+    os.dup2(read_fd, 3)
+    os.close(read_fd)
+os.set_inheritable(3, True)
+read = child.read_secrets
+def checked_read(fd):
+    assert not os.get_inheritable(fd)
+    return read(fd)
+child.read_secrets = checked_read
+raise SystemExit(child.main())
+""",
+        ],
+        input=json.dumps(document).encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        check=True,
+        timeout=15,
+    )
+    envelope = parse_result_envelope(completed.stdout)
+    assert envelope.output == {"refs": ["token"] if declared else []}
+
+
+def test_import_failure_is_redacted(provider_root: Path) -> None:
+    from cruxible_provider_runtime.secrets import REDACTION_PLACEHOLDER, open_secret_channel
+
+    marker = "test-import-marker"
+    (provider_root / "import_failure.py").write_text(
+        f"raise ImportError({marker!r})", encoding="utf-8"
+    )
+    document = _context("sample.echo", "Echo")
+    document["entrypoint"] = "import_failure:Echo"
+    with open_secret_channel({"token": marker}) as fd:
+        document["secret_channel"] = {"fd": fd, "refs": [{"ref": "token"}]}
+        completed = subprocess.run(
+            [sys.executable, "-m", CHILD_MODULE],
+            input=json.dumps(document).encode(),
+            capture_output=True,
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root))),
+            },
+            pass_fds=(fd,),
+            check=True,
+            timeout=15,
+        )
+    assert marker.encode() not in completed.stdout
+    refusal = parse_result_envelope(completed.stdout).refusal
+    assert refusal is not None
+    assert refusal.detail["detail_message"] == REDACTION_PLACEHOLDER

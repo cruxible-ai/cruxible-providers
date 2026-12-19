@@ -1,8 +1,8 @@
 """The provider-side process harness.
 
 Run as ``python -m cruxible_provider_runtime.child``: reads a run context from
-stdin, resolves the entrypoint, checks that it serves the run's operation,
-opens the secret channel the run context names, invokes the provider, and
+stdin, drains and closes the secret channel, resolves the entrypoint,
+checks that it serves the run's operation, invokes the provider, and
 writes a result envelope on the process's original standard output.
 
 **Only the harness produces runtime refusals.** A refusal the harness raises
@@ -48,6 +48,7 @@ import sys
 from collections.abc import Iterator, Mapping
 from typing import Any, cast
 
+from .container_entry import SECRET_CHANNEL_FD
 from .egress import EgressRecorder
 from .errors import Declined, ProviderErrorPayload, Refusal, RefusalCode, RefusalError, refuse
 from .protocol import PROTOCOL_VERSION, ResultEnvelope, Trace, Unencodable, parse_run_context
@@ -354,6 +355,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         context = parse_run_context(raw)
         run_id = context.run_id
+        # No provider code, including module import, runs with an inherited
+        # bundle still open. Import and construction failures need redaction too.
+        if context.secret_channel is not None:
+            fd = context.secret_channel.fd
+            if fd == envelope_fd:
+                raise refuse(RefusalCode.UNRESOLVED_SECRET_REF, "secret channel was not delivered")
+            os.set_inheritable(fd, False)
+            secrets = read_secrets(fd)
+            missing = [ref.ref for ref in context.secret_channel.refs if ref.ref not in secrets]
+            if missing:
+                raise refuse(
+                    RefusalCode.UNRESOLVED_SECRET_REF,
+                    f"secret channel is missing refs: {missing}",
+                    refs=missing,
+                )
+        elif envelope_fd != SECRET_CHANNEL_FD:
+            with contextlib.suppress(OSError):
+                os.close(SECRET_CHANNEL_FD)
         if "--entrypoint" in args:
             named = args[args.index("--entrypoint") + 1]
             if named != context.entrypoint:
@@ -375,15 +394,6 @@ def main(argv: list[str] | None = None) -> int:
                 operation=context.operation,
                 declared=list(operations),
             )
-        if context.secret_channel is not None:
-            secrets = read_secrets(context.secret_channel.fd)
-            missing = [ref.ref for ref in context.secret_channel.refs if ref.ref not in secrets]
-            if missing:
-                raise refuse(
-                    RefusalCode.UNRESOLVED_SECRET_REF,
-                    f"secret channel is missing refs: {missing}",
-                    refs=missing,
-                )
         provider_context = ProviderRunContext(
             run_id=context.run_id,
             operation=context.operation,
