@@ -99,6 +99,11 @@ there: a `value_kind` declaring categorical encoding on `ts.anomaly`, and
 `known_matches` on `match.record`, which never trains. Closing them is the
 input Contracts' job.
 
+`match.record` accepts column names of up to 64 ASCII letters, digits and
+underscores, starting with a letter or underscore. Unblocked matching is
+limited to 256 records (32,640 pairs). Splink runs on an in-memory DuckDB
+connection with external access disabled.
+
 ## Determinism and tolerances
 
 Every engine here is deterministic given a fixed input, and no implementation

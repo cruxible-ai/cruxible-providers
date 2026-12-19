@@ -31,8 +31,9 @@ labelled inputs this one deliberately does not model.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, TypeGuard
 
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
@@ -47,8 +48,15 @@ from .refusals import (
 
 __all__ = ["DEFAULT_THRESHOLD", "RecordLinkage"]
 
+MAX_UNBLOCKED_RECORDS = 256
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
 DEFAULT_THRESHOLD = 0.0
 """Return every candidate pair by default: filtering is the reviewer's call."""
+
+
+def _identifier(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
 
 
 class RecordLinkage:
@@ -66,9 +74,14 @@ class RecordLinkage:
         if not all(isinstance(record, Mapping) for record in records):
             return decline(INVALID_PARAMETER, "each record must be an object")
 
+        # Splink builds SQL from column names, including the columns it
+        # discovers while registering the frame.
+        columns = {name for record in records for name in record}
+        if not all(_identifier(name) for name in columns):
+            return decline(INVALID_PARAMETER, "record columns must be simple identifiers")
         identifier_field = payload.get("unique_id_field", "unique_id")
-        if not isinstance(identifier_field, str) or not identifier_field:
-            return decline(INVALID_PARAMETER, "unique_id_field must be a non-empty string")
+        if not _identifier(identifier_field):
+            return decline(INVALID_PARAMETER, "unique_id_field must be a simple identifier")
         missing_id = [
             index for index, record in enumerate(records) if identifier_field not in record
         ]
@@ -89,14 +102,23 @@ class RecordLinkage:
                 prior_match_probability=prior,
             )
 
-        comparisons = self._comparisons(payload, records)
+        comparisons = self._comparisons(payload, columns)
         if isinstance(comparisons, ProviderResult):
             return comparisons
 
-        blocking_fields = [
-            str(field) for field in (payload.get("blocking_fields") or []) if isinstance(field, str)
-        ]
-        columns = {name for record in records for name in record}
+        blocking = payload.get("blocking_fields", [])
+        if (
+            not isinstance(blocking, Sequence)
+            or isinstance(blocking, str | bytes)
+            or not all(_identifier(field) for field in blocking)
+        ):
+            return decline(INVALID_PARAMETER, "blocking_fields must list simple identifiers")
+        blocking_fields = list(blocking)
+        if not blocking_fields and len(records) > MAX_UNBLOCKED_RECORDS:
+            return decline(
+                INVALID_PARAMETER,
+                f"more than {MAX_UNBLOCKED_RECORDS} records require blocking_fields",
+            )
         unknown_blocking = [field for field in blocking_fields if field not in columns]
         if unknown_blocking:
             return decline(
@@ -130,18 +152,19 @@ class RecordLinkage:
 
     @staticmethod
     def _comparisons(
-        payload: Any, records: Sequence[Any]
+        payload: Any, columns: set[str]
     ) -> list[tuple[str, float, float]] | ProviderResult:
         raw = payload.get("comparisons")
         if not isinstance(raw, Sequence) or isinstance(raw, str | bytes) or not raw:
             return decline(INVALID_PARAMETER, "comparisons must be a non-empty array")
-        columns = {name for record in records for name in record}
         parsed: list[tuple[str, float, float]] = []
         for comparison in raw:
             if not isinstance(comparison, Mapping):
                 return decline(INVALID_PARAMETER, "each comparison must be an object")
             field = comparison.get("field")
-            if not isinstance(field, str) or field not in columns:
+            if not _identifier(field):
+                return decline(INVALID_PARAMETER, "comparison fields must be simple identifiers")
+            if field not in columns:
                 return decline(
                     UNKNOWN_COLUMN,
                     f"comparison names field {field!r}, which the records do not carry",
@@ -179,10 +202,12 @@ class RecordLinkage:
         prior: float,
         threshold: float,
     ) -> ProviderResult:
+        import duckdb
         import pandas as pd
         import splink
         import splink.comparison_level_library as cll
         from splink import DuckDBAPI, Linker, SettingsCreator, block_on
+        from splink.blocking_rule_library import CustomRule
         from splink.comparison_library import CustomComparison
 
         frame = pd.DataFrame([dict(record) for record in records])
@@ -204,26 +229,16 @@ class RecordLinkage:
                 )
                 for field, m, u in comparisons
             ],
-            # An empty ``blocking_fields`` means no blocking: ``block_on("1")``
-            # is the full cross product, stated explicitly, because an empty
-            # rule list would otherwise reach splink as a silent
-            # misconfiguration rather than as a choice. Nothing classifies the
-            # input any more, so how large a pair space a run may ask for is
-            # the operation's input Contract's to bound, not this code's.
+            # The explicit all-pairs rule is only available for bounded inputs.
             blocking_rules_to_generate_predictions=[block_on(field) for field in blocking_fields]
-            or [block_on("1")],
+            or [CustomRule("1 = 1")],
             retain_intermediate_calculation_columns=True,
         )
 
-        linker = Linker(frame, settings, db_api=DuckDBAPI())
-        # splink ships a py.typed marker but leaves this accessor unannotated,
-        # so a strict check reads it as an untyped call in typed context. The
-        # ignore is pinned to the one call rather than widened to the module:
-        # everything else splink exposes here does type-check, and the row
-        # values are re-typed field by field immediately below.
-        predicted = linker.inference.predict(
-            threshold_match_probability=threshold
-        ).as_pandas_dataframe()  # type: ignore[no-untyped-call]
+        with duckdb.connect(":memory:", config={"enable_external_access": False}) as connection:
+            linker = Linker(frame, settings, db_api=DuckDBAPI(connection=connection))
+            predictions = linker.inference.predict(threshold_match_probability=threshold)
+            predicted = predictions.as_pandas_dataframe()  # type: ignore[no-untyped-call]
 
         pairs: list[dict[str, Any]] = []
         for row in predicted.to_dict("records"):
