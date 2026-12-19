@@ -532,3 +532,26 @@ def test_import_failure_is_redacted(provider_root: Path) -> None:
     refusal = parse_result_envelope(completed.stdout).refusal
     assert refusal is not None
     assert refusal.detail["detail_message"] == REDACTION_PLACEHOLDER
+
+
+def test_runpy_wrapper_finally_runs_after_the_envelope(provider_root: Path) -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import runpy, sys
+try:
+    runpy.run_module("cruxible_provider_runtime.child", run_name="__main__")
+finally:
+    print("wrapper cleanup", file=sys.stderr)
+""",
+        ],
+        input=json.dumps(_context("sample.upper", "Cases")).encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        check=True,
+        timeout=15,
+    )
+    assert parse_result_envelope(completed.stdout).status == "ok"
+    assert b"wrapper cleanup" in completed.stderr

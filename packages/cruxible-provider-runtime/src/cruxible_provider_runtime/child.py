@@ -464,8 +464,9 @@ def main(argv: list[str] | None = None) -> int:
     # Flush whatever the provider left buffered on the redirected stream first,
     # so its noise cannot arrive after the process has been reaped, and write the
     # envelope on the descriptor nothing else can reach.
-    with contextlib.suppress(ValueError, OSError):
-        sys.stdout.flush()
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(ValueError, OSError):
+            stream.flush()
     with os.fdopen(envelope_fd, "wb", closefd=True) as out:
         out.write(payload)
         out.flush()
@@ -473,4 +474,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover - process entry
-    os._exit(main())
+    # The executor wraps run_module in a finally block to reap descendants.
+    raise SystemExit(main())
