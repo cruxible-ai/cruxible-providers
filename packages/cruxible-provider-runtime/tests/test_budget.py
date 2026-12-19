@@ -125,3 +125,39 @@ def test_spending_within_the_cost_budget_passes() -> None:
 
 def test_an_absent_cost_budget_is_not_a_zero_budget() -> None:
     enforce_cost_budget(FAST, consumed_cost_units=1_000_000.0)
+
+
+def test_clean_exit_also_reaps_background_group_members() -> None:
+    """EOF on a separate pipe proves the grandchild released its only writer."""
+
+    import os
+    import select
+
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            outcome = run_with_budget(
+                [
+                    sys.executable,
+                    "-c",
+                    """
+import subprocess, sys
+subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(5)"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    pass_fds=(int(sys.argv[1]),),
+)
+""",
+                    str(write_fd),
+                ],
+                stdin_bytes=b"",
+                pass_fds=(write_fd,),
+                budgets=FAST,
+            )
+        finally:
+            os.close(write_fd)
+        assert outcome.returncode == 0
+        assert select.select([read_fd], [], [], 2)[0] == [read_fd]
+        assert os.read(read_fd, 1) == b""
+    finally:
+        os.close(read_fd)
