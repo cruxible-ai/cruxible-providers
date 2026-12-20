@@ -447,7 +447,10 @@ def test_the_harness_still_observes_a_missing_secret_ref(provider_root: Path) ->
 
 
 @pytest.mark.parametrize("declared", [True, False])
-def test_fixed_channel_is_closed_before_import(provider_root: Path, declared: bool) -> None:
+@pytest.mark.parametrize("kind", ["pipe", "file"])
+def test_fixed_channel_is_closed_before_import(
+    provider_root: Path, declared: bool, kind: str
+) -> None:
     """Exercise fd 3 in a fresh interpreter, leaving pytest's own descriptors alone."""
 
     (provider_root / "channel_probe.py").write_text(
@@ -478,11 +481,17 @@ class Probe:
             sys.executable,
             "-c",
             """
-import os
+import os, sys
 from cruxible_provider_runtime import child
-read_fd, write_fd = os.pipe()
-os.write(write_fd, b'{"token":"test-channel-value"}')
-os.close(write_fd)
+payload = b'{"token":"test-channel-value"}'
+if sys.argv[1] == "pipe":
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, payload)
+    os.close(write_fd)
+else:
+    read_fd = os.open("bundle", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.write(read_fd, payload)
+    os.lseek(read_fd, 0, os.SEEK_SET)
 if read_fd != 3:
     os.dup2(read_fd, 3)
     os.close(read_fd)
@@ -494,7 +503,9 @@ def checked_read(fd):
 child.read_secrets = checked_read
 raise SystemExit(child.main())
 """,
+            kind,
         ],
+        cwd=provider_root,
         input=json.dumps(document).encode(),
         capture_output=True,
         env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
@@ -503,6 +514,67 @@ raise SystemExit(child.main())
     )
     envelope = parse_result_envelope(completed.stdout)
     assert envelope.output == {"refs": ["token"] if declared else []}
+
+
+@pytest.mark.parametrize("inheritable", [False, True])
+def test_runpy_wrapper_keeps_its_fd3_lease_socket(provider_root: Path, inheritable: bool) -> None:
+    """Core creates the listener in-process before running the harness."""
+
+    (provider_root / "lease_probe.py").write_text(
+        """
+from __main__ import echo_lease
+from cruxible_provider_runtime.provider_api import ProviderResult
+
+echo_lease()
+
+class Probe:
+    operations = ("sample.echo",)
+
+    def __call__(self, context):
+        echo_lease()
+        return ProviderResult.ok({})
+""",
+        encoding="utf-8",
+    )
+    document = _context("sample.echo", "Probe")
+    document["entrypoint"] = "lease_probe:Probe"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import runpy, socket, sys
+
+def echo_lease():
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect("lease.sock")
+        connection, _ = listener.accept()
+        with connection:
+            connection.sendall(b"ok")
+        assert client.recv(2) == b"ok"
+
+with socket.socket(socket.AF_UNIX) as listener:
+    assert listener.fileno() == 3
+    listener.set_inheritable(sys.argv[1] == "True")
+    listener.settimeout(2)
+    listener.bind("lease.sock")
+    listener.listen()
+    try:
+        runpy.run_module("cruxible_provider_runtime.child", run_name="__main__")
+    finally:
+        echo_lease()
+""",
+            str(inheritable),
+        ],
+        cwd=provider_root,  # Keep the Unix socket name short even in a deep checkout.
+        input=json.dumps(document).encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert parse_result_envelope(completed.stdout).status == "ok"
 
 
 def test_import_failure_is_redacted(provider_root: Path) -> None:

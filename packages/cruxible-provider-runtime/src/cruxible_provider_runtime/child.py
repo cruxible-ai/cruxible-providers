@@ -44,6 +44,7 @@ import contextlib
 import importlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Iterator, Mapping
 from typing import Any, cast
@@ -380,8 +381,13 @@ def main(argv: list[str] | None = None) -> int:
                     refs=missing,
                 )
         elif envelope_fd != SECRET_CHANNEL_FD:
+            # Core's in-process wrapper may own fd 3 (the lease socket).
+            # The shim only passes inheritable memory files or pipes over exec.
             with contextlib.suppress(OSError):
-                os.close(SECRET_CHANNEL_FD)
+                if os.get_inheritable(SECRET_CHANNEL_FD):
+                    mode = os.fstat(SECRET_CHANNEL_FD).st_mode
+                    if stat.S_ISREG(mode) or stat.S_ISFIFO(mode):
+                        os.close(SECRET_CHANNEL_FD)
         if "--entrypoint" in args:
             position = args.index("--entrypoint") + 1
             if position >= len(args):
