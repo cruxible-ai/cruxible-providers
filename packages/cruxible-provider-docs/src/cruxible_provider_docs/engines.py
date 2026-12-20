@@ -241,7 +241,8 @@ class DoclingMarkdownEngine:
         return MarkdownResult(
             engine=self.name,
             markdown=document.export_to_markdown(),
-            page_count=len(pages) if pages is not None else 1,
+            # Docling returns an empty page map for unpaginated HTML.
+            page_count=len(pages) if pages else 1,
             metadata={"status": str(getattr(result, "status", ""))},
         )
 

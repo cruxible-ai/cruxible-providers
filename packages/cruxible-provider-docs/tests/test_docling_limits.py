@@ -60,6 +60,12 @@ def test_docling_limits_and_local_models(converter: Mock, tmp_path: Path) -> Non
         assert options.artifacts_path == tmp_path / "models"
 
 
+def test_unpaginated_html_counts_as_one_document_page(converter: Mock) -> None:
+    converter.return_value.convert.return_value.document.pages = {}
+    result = DoclingMarkdownEngine().convert(b"hello", filename="file.html", media_type="text/html")
+    assert result.page_count == 1
+
+
 @pytest.mark.parametrize(
     ("error", "code"),
     [
