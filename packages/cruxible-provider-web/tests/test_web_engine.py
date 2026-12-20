@@ -90,7 +90,16 @@ def page_url(requests_seen: list[str]) -> Iterator[str]:
     ``/moving`` the page that moves on to ``/second``.
     """
 
-    bodies = {"/stream": STREAMING_PAGE, "/moving": MOVING_PAGE, "/second": SECOND_PAGE}
+    bodies = {
+        "/stream": STREAMING_PAGE,
+        "/moving": MOVING_PAGE,
+        "/second": SECOND_PAGE,
+        "/cancel": b"""<main>Ready</main><script>
+            const controller = new AbortController();
+            fetch('/unused', {signal: controller.signal}).catch(() => {});
+            controller.abort();
+        </script>""",
+    }
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -248,6 +257,12 @@ def test_the_browser_does_not_send_a_refused_redirect(
             f"{origin}/redirect", timeout_seconds=5, recorder=EgressRecorder()
         )
     assert requests_seen == ["/redirect"]
+
+
+@pytest.mark.usefixtures("browser_available")
+def test_the_browser_tolerates_a_cancelled_subrequest(page_url: str) -> None:
+    rendered = _render(page_url.removesuffix("/dashboard") + "/cancel")
+    assert "<main>Ready</main>" in rendered.html
 
 
 @pytest.mark.usefixtures("browser_available")

@@ -734,6 +734,51 @@ def test_browser_refuses_a_rebound_request_before_continuing_it() -> None:
     page.routes[-1].abort.assert_called_once()
 
 
+class TargetClosedError(Exception):
+    """Same public failure as Playwright when a target disappears mid-callback."""
+
+
+@pytest.mark.parametrize("intercept", ["route", "redirect"])
+@pytest.mark.parametrize("blocked", [True, False])
+@pytest.mark.parametrize("error", [RuntimeError("Invalid InterceptionId."), TargetClosedError()])
+def test_cancelled_interception_preserves_the_original_decision(
+    intercept: str, blocked: bool, error: Exception
+) -> None:
+    target = "http://10.0.0.7/cancelled" if blocked else "https://cdn.example/cancelled"
+
+    def cancelled(page: _FakePage) -> None:
+        if intercept == "route":
+            route = Mock()
+            route.request.url = target
+            route.request.is_navigation_request.return_value = False
+            action = route.abort if blocked else route.continue_
+            action.side_effect = error
+            page._route(route)
+            action.assert_called_once()
+        else:
+            paused = page.session.on.call_args.args[1]
+            page.session.send.side_effect = error
+            paused({"requestId": "2", "redirectedRequestId": "1", "request": {"url": target}})
+            command = "Fetch.failRequest" if blocked else "Fetch.continueRequest"
+            assert page.session.send.call_args.args[0] == command
+
+    result, _ = _run(_page(while_read=cancelled))
+    if blocked:
+        assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+    else:
+        assert result.status == "ok"
+
+
+def test_unexpected_interception_failures_are_visible() -> None:
+    def broken(page: _FakePage) -> None:
+        paused = page.session.on.call_args.args[1]
+        page.session.send.side_effect = RuntimeError("unexpected protocol error")
+        paused({"requestId": "2"})
+
+    with pytest.raises(RuntimeError, match="unexpected protocol error"):
+        _run(_page(while_read=broken))
+
+
 def test_websocket_route_does_not_connect() -> None:
     page = _page()
     result, _ = _run(page)

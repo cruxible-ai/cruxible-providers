@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import os
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -164,6 +165,23 @@ def _record_contact(recorder: EgressRecorder, url: str) -> None:
     recorder.record(url)
 
 
+@contextmanager
+def _allow_cancelled_interception() -> Iterator[None]:
+    """A request may be gone by the time Chromium receives the routing decision."""
+
+    try:
+        yield
+    except Exception as exc:
+        # Playwright exposes stale CDP IDs as a generic Error. Its target-closed
+        # subclass is private, and the base installation has no Playwright.
+        if (
+            type(exc).__name__ != "TargetClosedError"
+            and "Invalid InterceptionId" not in str(exc)
+            and "Target page, context or browser has been closed" not in str(exc)
+        ):
+            raise
+
+
 def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None]:
     """Abort refused requests and preserve the reason across Playwright callbacks."""
 
@@ -183,10 +201,12 @@ def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None
         return False
 
     def route_request(route: Any) -> None:
-        if allowed(route.request.url):
-            route.continue_()
-        else:
-            route.abort("blockedbyclient")
+        permitted = allowed(route.request.url)
+        with _allow_cancelled_interception():
+            if permitted:
+                route.continue_()
+            else:
+                route.abort("blockedbyclient")
 
     context = page.context
     context.route("**/*", route_request)
@@ -214,10 +234,12 @@ def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None
 
     def paused(event: dict[str, Any]) -> None:
         params = {"requestId": event["requestId"]}
-        if event.get("redirectedRequestId") and not allowed(event["request"]["url"]):
-            session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
-        else:
-            session.send("Fetch.continueRequest", params)
+        blocked = event.get("redirectedRequestId") and not allowed(event["request"]["url"])
+        with _allow_cancelled_interception():
+            if blocked:
+                session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
+            else:
+                session.send("Fetch.continueRequest", params)
 
     session.on("Fetch.requestPaused", paused)
     session.send("Fetch.enable")
