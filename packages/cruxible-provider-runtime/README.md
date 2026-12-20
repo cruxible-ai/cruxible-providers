@@ -255,6 +255,9 @@ python -m cruxible_provider_runtime.container_entry \
 | `--secret-path <path>` | A file on a **tmpfs/ramfs** mount inside the container | Opens it (`O_NOFOLLOW`, `O_NONBLOCK`), refuses anything that is not a regular file on a memory-backed mount with exactly one name, refuses a bundle over the cap, **unlinks the path**, then reads it bounded into an anonymous in-memory copy |
 | `--secret-pipe-fd <n>` | A one-shot pipe, written and left open on descriptor *n* | Drains it under the same bounded read and re-delivers the bytes the same way, so what the child reads has an end |
 
+For path delivery, use mode `0600` for the same UID. A different UID can use
+`0640` with a shared group. The shim refuses group writes and all world access.
+
 Both end in the same thing: an anonymous descriptor carrying a copy of the
 bundle, which is what the child inherits on the fixed number. Path mode copies
 so a writer still holding the unlinked inode cannot change the child's

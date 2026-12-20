@@ -459,9 +459,9 @@ def _open_secret_path(path: str) -> int:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ShimRefusalError(ShimRefusal.SECRET_PATH_UNREADABLE)
-        # An executor running as a different uid may deliver via a shared
-        # group. A same-uid delivery has no need for group access.
-        forbidden = 0o077 if info.st_uid == os.geteuid() else 0o007
+        # A different uid may deliver via a shared group. Group members
+        # may read that file, but must not be able to replace its contents.
+        forbidden = 0o077 if info.st_uid == os.geteuid() else 0o027
         if info.st_mode & forbidden:
             raise ShimRefusalError(ShimRefusal.SECRET_PATH_NOT_EXCLUSIVE)
         magic = filesystem_magic(fd)

@@ -1436,3 +1436,17 @@ def test_a_different_owner_can_deliver_by_group(
     monkeypatch.setattr(os, "geteuid", lambda: other)
     os.close(container_entry._open_secret_path(str(path)))
     assert not path.exists()
+
+
+def test_group_writable_secret_from_another_owner_is_refused_before_unlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _pretend_filesystem(monkeypatch, TMPFS_MAGIC)
+    path = _bundle_file(tmp_path)
+    path.chmod(0o660)
+    other = path.stat().st_uid + 1
+    monkeypatch.setattr(os, "geteuid", lambda: other)
+    with pytest.raises(container_entry.ShimRefusalError) as caught:
+        os.close(container_entry._open_secret_path(str(path)))
+    assert caught.value.code is ShimRefusal.SECRET_PATH_NOT_EXCLUSIVE
+    assert path.exists()
