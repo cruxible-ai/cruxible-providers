@@ -94,6 +94,9 @@ def page_url(requests_seen: list[str]) -> Iterator[str]:
         "/stream": STREAMING_PAGE,
         "/popup": b"<script>window.open('/redirect')</script>",
         "/blank": b"<script>window.open('about:blank')</script>",
+        "/blank-fetch": (
+            b"<script>const w = window.open('about:blank'); if (w) w.fetch('/redirect');</script>"
+        ),
         "/embedded": b"<iframe src='/second'></iframe>",
         "/moving": MOVING_PAGE,
         "/second": SECOND_PAGE,
@@ -263,7 +266,7 @@ def test_the_browser_does_not_send_a_refused_redirect(
 
 
 @pytest.mark.usefixtures("browser_available")
-@pytest.mark.parametrize("path", ["/popup", "/blank"])
+@pytest.mark.parametrize("path", ["/popup", "/blank", "/blank-fetch"])
 def test_browser_refuses_popups_before_they_follow_redirects(
     page_url: str, requests_seen: list[str], path: str
 ) -> None:

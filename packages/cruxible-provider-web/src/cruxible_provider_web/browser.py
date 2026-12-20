@@ -209,16 +209,18 @@ def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None
                 popup.close()
 
     def route_request(route: Any) -> None:
-        # A popup's first request can precede the context's page event.
-        # Only the driven page has the CDP redirect interceptor.
-        if route.request.is_navigation_request():
-            try:
-                owner = route.request.frame.page
-            except Exception:
-                # Playwright raises when the new frame does not yet exist.
-                owner = None
-            if owner is not page:
-                refuse_popup()
+        # A popup's first request (or a subresource fetch from an about:blank
+        # popup, or a worker request outside any frame) can precede the
+        # context's page event. Only the driven page has the CDP redirect
+        # interceptor.
+        try:
+            owner = route.request.frame.page
+        except Exception:
+            # Playwright raises when the new frame does not yet exist or when a
+            # request is not associated with a frame.
+            owner = None
+        if owner is not page:
+            refuse_popup()
         permitted = allowed(route.request.url)
         with _allow_cancelled_interception():
             if permitted:

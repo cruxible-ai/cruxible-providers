@@ -830,6 +830,7 @@ def test_cancelled_interception_preserves_the_original_decision(
         if intercept == "route":
             route = Mock()
             route.request.url = target
+            route.request.frame.page = page
             route.request.is_navigation_request.return_value = False
             action = route.abort if blocked else route.continue_
             action.side_effect = error
@@ -874,13 +875,25 @@ def test_popup_is_closed_and_context_contacts_are_recorded() -> None:
     assert {"https://popup.example", "https://redirect.example"} <= set(recorder.observed())
 
 
-def test_popup_navigation_is_aborted_before_its_first_response() -> None:
+@pytest.mark.parametrize(
+    ("navigation", "missing_frame"),
+    [(True, False), (False, False), (False, True)],
+    ids=["popup-navigation", "popup-subresource", "frameless-request"],
+)
+def test_non_page_requests_are_aborted_before_their_first_response(
+    navigation: bool, missing_frame: bool
+) -> None:
     route = Mock()
-    route.request.is_navigation_request.return_value = True
+    route.request.is_navigation_request.return_value = navigation
     route.request.url = "https://popup.example/open"
 
     def opening(page: _FakePage) -> None:
-        route.request.frame.page = Mock()
+        if missing_frame:
+            type(route.request).frame = property(
+                lambda _self: (_ for _ in ()).throw(RuntimeError("no frame"))
+            )
+        else:
+            route.request.frame.page = Mock()
         page._route(route)
 
     result, _ = _run(_page(while_read=opening))
@@ -895,6 +908,7 @@ def test_popup_close_cannot_mask_a_private_address_refusal() -> None:
 
     def opening(page: _FakePage) -> None:
         route = Mock()
+        route.request.frame.page = page
         route.request.is_navigation_request.return_value = False
         route.request.url = "http://10.0.0.7/image"
         page._route(route)
