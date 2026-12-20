@@ -33,10 +33,15 @@ def _read(encoding: str, *chunks: bytes, cap: int) -> bytes:
         return client.get("https://example.com/", cap_bytes=cap).body
 
 
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 def test_inflate_is_bounded_before_the_first_byte_is_yielded(
     monkeypatch: pytest.MonkeyPatch,
+    encoding: str,
 ) -> None:
-    compressed = gzip.compress(b"a" * (1024 * 1024))
+    data = b"a" * (1024 * 1024)
+    compressed = (
+        gzip.compress(data) if encoding == "gzip" else zlib.compress(data, wbits=-zlib.MAX_WBITS)
+    )
     cap = 2048
     assert len(compressed) < cap
     make_decoder = zlib.decompressobj
@@ -53,8 +58,8 @@ def test_inflate_is_bounded_before_the_first_byte_is_yielded(
 
     monkeypatch.setattr(zlib, "decompressobj", Decoder)
     with pytest.raises(ResponseTooLarge) as exc:
-        _read("gzip", compressed, cap=cap)
-    assert limits == [cap + 1]
+        _read(encoding, compressed, cap=cap)
+    assert limits == [cap + 1] * (1 if encoding == "gzip" else 2)
     assert exc.value.read_bytes == cap + 1
 
 
@@ -65,6 +70,38 @@ def test_split_stream_can_fill_the_limit_exactly(encoding: str) -> None:
     assert _read(encoding, raw[:1], raw[1:-4], raw[-4:], cap=len(data)) == data
     with pytest.raises(ResponseTooLarge):
         _read(encoding, raw, cap=len(data) - 1)
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+def test_empty_compressed_response_is_an_empty_body(encoding: str) -> None:
+    assert _read(encoding, b"", cap=1) == b""
+    with pytest.raises(Declined, match="incomplete"):
+        _read(encoding, b"\x78", cap=1)
+
+
+def test_raw_deflate_can_start_with_a_one_byte_chunk() -> None:
+    data = b"hello" * 30000
+    raw = zlib.compress(data, wbits=-zlib.MAX_WBITS)
+    assert _read("deflate", raw[:1], raw[1:2], raw[2:], cap=len(data)) == data
+    with pytest.raises(ResponseTooLarge):
+        _read("deflate", raw[:1], raw[1:], cap=len(data) - 1)
+    with pytest.raises(Declined, match="incomplete"):
+        _read("deflate", raw[:-1], cap=len(data))
+
+
+def test_a_late_deflate_failure_never_restarts_the_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = zlib.compress(b"example")
+    create = zlib.decompressobj
+    attempts = []
+
+    def decoder(wbits: int) -> Any:
+        attempts.append(wbits)
+        return create(wbits)
+
+    monkeypatch.setattr(zlib, "decompressobj", decoder)
+    with pytest.raises(Declined, match="invalid compressed"):
+        _read("deflate", data[:-1], bytes([data[-1] ^ 1]), cap=256)
+    assert attempts == [zlib.MAX_WBITS]
 
 
 def test_raw_limit_applies_even_if_decoded_body_is_small() -> None:

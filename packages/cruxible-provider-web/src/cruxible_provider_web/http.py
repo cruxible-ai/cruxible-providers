@@ -258,6 +258,8 @@ def _bounded_body(response: httpx.Response, cap_bytes: int) -> bytes:
     decoder = None
     if encoding != "identity":
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
+    try_raw_deflate = encoding == "deflate"
+    prefix = b""
     body = bytearray()
     raw_bytes = 0
     for chunk in response.iter_raw():
@@ -267,11 +269,23 @@ def _bounded_body(response: httpx.Response, cap_bytes: int) -> bytes:
         if decoder is None:
             body.extend(chunk)
             continue
+        if try_raw_deflate:
+            # Some servers omit the two-byte zlib header. Keep a split
+            # first byte so a raw RFC 1951 retry sees the entire prefix.
+            chunk = prefix + chunk
+            if len(chunk) < 2:
+                prefix = chunk
+                continue
         while chunk:
             try:
                 decoded = decoder.decompress(chunk, min(65536, cap_bytes - len(body) + 1))
             except zlib.error as exc:
+                if try_raw_deflate:
+                    try_raw_deflate = False
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    continue
                 raise decline(PROVIDER_DECLINED, "invalid compressed HTTP response") from exc
+            try_raw_deflate = False
             if len(body) + len(decoded) > cap_bytes:
                 raise ResponseTooLarge(cap_bytes, len(body) + len(decoded))
             body.extend(decoded)
@@ -279,7 +293,7 @@ def _bounded_body(response: httpx.Response, cap_bytes: int) -> bytes:
                 raise decline(PROVIDER_DECLINED, "trailing data in compressed HTTP response")
             chunk = decoder.unconsumed_tail
     # A complete stream needs no unbounded flush. Never accept a partial body.
-    if decoder is not None and not decoder.eof:
+    if decoder is not None and raw_bytes > 0 and not decoder.eof:
         raise decline(PROVIDER_DECLINED, "incomplete compressed HTTP response")
     return bytes(body)
 
