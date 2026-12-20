@@ -106,7 +106,8 @@ def wheel_registration(path: Path) -> Iterator[RegistrationBundle]:
         for item in archive.infolist():
             member = PurePosixPath(item.filename)
             if (
-                member.is_absolute()
+                not member.parts
+                or member.is_absolute()
                 or ".." in member.parts
                 or "\\" in item.filename
                 or str(member) in seen

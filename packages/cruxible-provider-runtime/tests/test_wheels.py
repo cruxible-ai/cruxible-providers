@@ -114,3 +114,15 @@ def test_wheel_record_has_a_row_limit(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(wheels, "MAX_ENTRIES", 2)
     with pytest.raises(ValueError, match="RECORD"), wheels.wheel_registration(path):
         pytest.fail("unbounded RECORD rows")
+
+
+@pytest.mark.parametrize("name", [".", "./"])
+def test_wheel_member_must_name_a_path_below_the_root(tmp_path: Path, name: str) -> None:
+    path = _wheel(tmp_path)
+    with ZipFile(path, "a") as archive:
+        archive.writestr(name, b"")
+    with (
+        pytest.raises(ValueError, match="unsafe or duplicate member"),
+        wheels.wheel_registration(path),
+    ):
+        pytest.fail("accepted an empty member path")
