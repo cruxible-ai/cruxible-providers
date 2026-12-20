@@ -697,6 +697,66 @@ def test_a_main_frame_served_from_a_private_address_is_not_captured(
     assert served_html == []
 
 
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("http://second.example/report", SETTLED),
+        ("http://second.example:80/report", SETTLED),
+        ("http://second.example:8080/report?q=1", "https://second.example:8080/report?q=1"),
+    ],
+)
+def test_synthetic_hsts_upgrade_has_no_peer(source: str, target: str) -> None:
+    redirect = _FakeResponse(
+        source, 307, {"Non-Authoritative-Reason": "HSTS", "Location": target}, server_address=None
+    )
+    served = _FakeResponse(target, 200)
+    page = _page(contacts=[], response=served, documents=[redirect, served])
+    result, _ = _run(page, input={"url": source})
+    assert result.status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "source", "target"),
+    [
+        (302, "hsts", "http://second.example/report", SETTLED),
+        (307, "", "http://second.example/report", SETTLED),
+        (307, "other", "http://second.example/report", SETTLED),
+        (307, "hsts", "http://first.example/report", SETTLED),
+        (307, "hsts", SETTLED, SETTLED),
+        (307, "hsts", "http://second.example/report", "http://second.example/report"),
+        (307, "hsts", "http://second.example/report", SETTLED + "?changed"),
+        (307, "hsts", "http://second.example/report", "https://second.example:8080/report"),
+        (307, "hsts", "http://second.example/report", ""),
+        (307, "hsts", "http://second.example/report", "https://[invalid"),
+    ],
+)
+def test_other_redirects_require_a_peer(status: int, reason: str, source: str, target: str) -> None:
+    redirect = _FakeResponse(
+        source,
+        status,
+        {"non-authoritative-reason": reason, "location": target},
+        server_address=None,
+    )
+    served = _FakeResponse(SETTLED, 200)
+    result, _ = _run(_page(response=served, documents=[redirect, served]))
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+
+
+@pytest.mark.parametrize("private_redirect", [True, False])
+def test_hsts_headers_never_exempt_a_real_peer(private_redirect: bool) -> None:
+    redirect = _FakeResponse(
+        "http://second.example/report",
+        307,
+        {"non-authoritative-reason": "hsts", "location": SETTLED},
+        server_address="10.0.0.7" if private_redirect else None,
+    )
+    served = _FakeResponse(
+        SETTLED, 200, server_address=PUBLIC_V4 if private_redirect else "10.0.0.7"
+    )
+    result, _ = _run(_page(response=served, documents=[redirect, served]))
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+
+
 @pytest.mark.parametrize("served", [None, "", "not-an-address"])
 def test_a_main_frame_without_a_readable_server_address_is_declined(served: str | None) -> None:
     page = _page(response=_FakeResponse(url=SETTLED, status=200, server_address=served))

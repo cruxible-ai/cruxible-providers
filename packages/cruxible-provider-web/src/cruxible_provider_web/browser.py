@@ -437,6 +437,27 @@ def _same_origin(current: str, served: str) -> bool:
     return here is not None and here == origin(served)
 
 
+def _is_hsts_upgrade(response: MainFrameResponse) -> bool:
+    """Chromium synthesizes a 307 for HSTS without opening an HTTP socket."""
+
+    if response.status != 307:
+        return False
+    headers = {key.lower(): value for key, value in response.all_headers().items()}
+    if headers.get("non-authoritative-reason", "").lower() != "hsts":
+        return False
+    try:
+        source = httpx.URL(response.url)
+        target = httpx.URL(headers.get("location", ""))
+        return (
+            source.scheme == "http"
+            and bool(source.host)
+            and not source.userinfo
+            and target == source.copy_with(scheme="https")
+        )
+    except httpx.InvalidURL:
+        return False
+
+
 def _judge_served(
     guard: AddressGuard, response: MainFrameResponse, *, url: str, engine: str
 ) -> None:
@@ -445,11 +466,13 @@ def _judge_served(
     The address is the one the browser reports it connected to, so a redirect
     onto a private host, or a name that resolved publicly when :meth:`vet` asked
     and privately when the browser did, is judged on where the bytes actually
-    came from. A response whose address the browser does not report, or reports
-    unreadably, is declined rather than trusted.
+    came from. Only a synthetic HSTS upgrade needs no peer. The resulting
+    HTTPS response is checked separately.
     """
 
     served = response.server_addr()
+    if served is None and _is_hsts_upgrade(response):
+        return
     reported = served.get("ipAddress") if served else None
     address = literal_address(reported) if isinstance(reported, str) else None
     host = urlsplit(response.url).hostname
