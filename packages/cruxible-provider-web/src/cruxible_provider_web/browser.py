@@ -15,8 +15,8 @@ is not on the public web, is not. Those decisions live in :func:`drive_page`,
 over the :class:`BrowserPage` protocol, so that the default lane can execute
 them against a double.
 
-The context intercepts HTTP requests and blocks WebSockets and service
-workers. Chromium exposes redirect hops separately through the DevTools
+The context intercepts HTTP requests and blocks popups, WebSockets and
+service workers. Chromium exposes redirect hops separately through the DevTools
 protocol. We check the serving address of each network response before
 returning the DOM. The browser still resolves names itself, so network
 containment remains the deployment's responsibility.
@@ -126,14 +126,11 @@ CONTACT_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _WEBSOCKET_DEFAULT_PORTS = {"ws": 80, "wss": 443}
 
 PAGE_CONTACT_EVENTS = ("request", "response", "websocket")
-"""The Playwright ``Page`` events :func:`drive_page` records a contact from.
+"""The Playwright events :func:`drive_page` records a contact from.
 
-``request`` and ``response`` cover every HTTP exchange the page makes, its
-redirects included. A WebSocket is not one of them: Playwright reports it only
-through the page's separate ``websocket`` event, so without that hook a page
-streaming from ``wss://stream.third.example`` would assemble into a Capture whose
-receipt never names the host. The names are Playwright's own (``Page.on``);
-``tests/test_web_engine.py`` holds them against a real browser.
+``request`` and ``response`` are recorded across the context, including
+requests made before a popup has a page object. Playwright reports WebSocket
+contacts separately on the driven page's ``websocket`` event.
 """
 
 
@@ -200,7 +197,28 @@ def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None
             refusal = decline(PROVIDER_DECLINED, "could not verify a browser request URL")
         return False
 
+    def refuse_popup() -> None:
+        nonlocal refusal
+        if refusal is None:
+            refusal = decline(PROVIDER_DECLINED, "the page opened an unexpected popup window")
+
+    def close_popup(popup: Any) -> None:
+        if popup is not page:
+            refuse_popup()
+            with _allow_cancelled_interception():
+                popup.close()
+
     def route_request(route: Any) -> None:
+        # A popup's first request can precede the context's page event.
+        # Only the driven page has the CDP redirect interceptor.
+        if route.request.is_navigation_request():
+            try:
+                owner = route.request.frame.page
+            except Exception:
+                # Playwright raises when the new frame does not yet exist.
+                owner = None
+            if owner is not page:
+                refuse_popup()
         permitted = allowed(route.request.url)
         with _allow_cancelled_interception():
             if permitted:
@@ -209,6 +227,7 @@ def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None
                 route.abort("blockedbyclient")
 
     context = page.context
+    context.on("page", close_popup)
     context.route("**/*", route_request)
     if not hasattr(context, "route_web_socket"):
         raise decline(
@@ -316,7 +335,8 @@ def drive_page(
         check_routes()
 
     for name in PAGE_CONTACT_EVENTS:
-        page.on(name, contacted)
+        emitter = page if name == "websocket" else page.context
+        emitter.on(name, contacted)
     page.context.on("response", lambda item: pending.append(item))
     page.on("response", document_response)
     try:

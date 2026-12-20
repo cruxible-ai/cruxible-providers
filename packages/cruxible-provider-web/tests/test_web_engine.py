@@ -92,6 +92,9 @@ def page_url(requests_seen: list[str]) -> Iterator[str]:
 
     bodies = {
         "/stream": STREAMING_PAGE,
+        "/popup": b"<script>window.open('/redirect')</script>",
+        "/blank": b"<script>window.open('about:blank')</script>",
+        "/embedded": b"<iframe src='/second'></iframe>",
         "/moving": MOVING_PAGE,
         "/second": SECOND_PAGE,
         "/cancel": b"""<main>Ready</main><script>
@@ -257,6 +260,25 @@ def test_the_browser_does_not_send_a_refused_redirect(
             f"{origin}/redirect", timeout_seconds=5, recorder=EgressRecorder()
         )
     assert requests_seen == ["/redirect"]
+
+
+@pytest.mark.usefixtures("browser_available")
+@pytest.mark.parametrize("path", ["/popup", "/blank"])
+def test_browser_refuses_popups_before_they_follow_redirects(
+    page_url: str, requests_seen: list[str], path: str
+) -> None:
+    origin = page_url.removesuffix("/dashboard")
+    with pytest.raises(Declined, match="popup") as refusal:
+        _render(origin + path)
+    assert refusal.value.code == PROVIDER_DECLINED
+    assert requests_seen == [path]
+
+
+@pytest.mark.usefixtures("browser_available")
+def test_a_frame_in_the_driven_page_can_navigate(page_url: str, requests_seen: list[str]) -> None:
+    rendered = _render(page_url.removesuffix("/dashboard") + "/embedded")
+    assert rendered.status_code == 200
+    assert requests_seen == ["/embedded", "/second"]
 
 
 @pytest.mark.usefixtures("browser_available")

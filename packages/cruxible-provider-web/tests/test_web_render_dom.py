@@ -174,7 +174,9 @@ class _FakePage:
         url_after: str | None = None,
         while_read: Callable[[_FakePage], None] | None = None,
     ) -> None:
-        self.context = self
+        self.context = Mock(wraps=self)
+        self.context.on.side_effect = self.on_context
+        self._context_handlers: dict[str, list[Callable[[Any], None]]] = {}
         self.session = Mock()
         self.routes: list[Mock] = []
         self._html = html
@@ -214,7 +216,18 @@ class _FakePage:
         self.order.append(event)
         self._handlers.setdefault(event, []).append(handler)
 
+    def on_context(self, event: str, handler: Callable[[Any], None]) -> None:
+        assert event in {"page", "request", "response"}
+        self.order.append(f"context.{event}")
+        self._context_handlers.setdefault(event, []).append(handler)
+
+    def emit_context(self, event: str, payload: Any) -> None:
+        for handler in self._context_handlers.get(event, []):
+            handler(payload)
+
     def emit(self, event: str, payload: Any) -> None:
+        if event in {"request", "response"}:
+            self.emit_context(event, payload)
         for handler in self._handlers.get(event, []):
             handler(payload)
 
@@ -226,6 +239,7 @@ class _FakePage:
             if event == "request" and not contacted.startswith("data:"):
                 route = Mock()
                 route.request.url = contacted
+                route.request.frame.page = self
                 self.routes.append(route)
                 self._route(route)
                 if route.abort.called:
@@ -325,7 +339,13 @@ def test_the_hooks_are_attached_before_the_navigation() -> None:
     result, _ = _run(page)
     assert result.status == "ok", result
     assert page.order[-1] == "goto"
-    assert set(page.order[:-1]) == {"request", "response", "websocket"}
+    assert set(page.order[:-1]) == {
+        "context.page",
+        "context.request",
+        "context.response",
+        "response",
+        "websocket",
+    }
 
 
 def test_every_hook_is_on_an_event_a_playwright_page_emits() -> None:
@@ -777,6 +797,52 @@ def test_unexpected_interception_failures_are_visible() -> None:
 
     with pytest.raises(RuntimeError, match="unexpected protocol error"):
         _run(_page(while_read=broken))
+
+
+def test_popup_is_closed_and_context_contacts_are_recorded() -> None:
+    popup = Mock()
+
+    def opening(page: _FakePage) -> None:
+        page.emit_context("request", _Event("https://popup.example/open"))
+        page.emit_context("response", _FakeResponse("https://redirect.example/next", 200))
+        page.emit_context("page", popup)
+
+    result, recorder = _run(_page(while_read=opening))
+    popup.close.assert_called_once()
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "popup" in result.refusal.message
+    assert {"https://popup.example", "https://redirect.example"} <= set(recorder.observed())
+
+
+def test_popup_navigation_is_aborted_before_its_first_response() -> None:
+    route = Mock()
+    route.request.is_navigation_request.return_value = True
+    route.request.url = "https://popup.example/open"
+
+    def opening(page: _FakePage) -> None:
+        route.request.frame.page = Mock()
+        page._route(route)
+
+    result, _ = _run(_page(while_read=opening))
+    route.abort.assert_called_once_with("blockedbyclient")
+    route.continue_.assert_not_called()
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+
+
+def test_popup_close_cannot_mask_a_private_address_refusal() -> None:
+    popup = Mock()
+    popup.close.side_effect = TargetClosedError()
+
+    def opening(page: _FakePage) -> None:
+        route = Mock()
+        route.request.is_navigation_request.return_value = False
+        route.request.url = "http://10.0.0.7/image"
+        page._route(route)
+        page.emit_context("page", popup)
+
+    result, _ = _run(_page(while_read=opening))
+    popup.close.assert_called_once()
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
 
 
 def test_websocket_route_does_not_connect() -> None:

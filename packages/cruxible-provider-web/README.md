@@ -223,10 +223,11 @@ origin comes from retained invocation configuration; it is recorded like other
 dynamic egress. This is not a network allowlist or a hosted containment policy.
 The adapter continues to enforce an explicit static allowlist when one is supplied.
 
-`web.render.dom` records browser contacts on the page's `request`, `response`
-and `websocket` events. Browser routes vet HTTP requests, including scripts and
-frames. Chromium's DevTools protocol pauses redirect hops separately. The
-context blocks service workers and WebSockets, and the browser runs without
+`web.render.dom` records HTTP requests and responses across the browser context
+and WebSocket events on the driven page. Browser routes vet HTTP requests,
+including scripts and frames. Chromium's DevTools protocol pauses redirect
+hops separately on the driven page. The adapter rejects popup navigations,
+closes unexpected pages and blocks service workers and WebSockets. It ignores
 ambient proxies. A Playwright build without WebSocket routing declines with
 `engine_unavailable`. The browser checks the assembled DOM against `max_bytes`
 before sending it back. The operation declares `dynamic:target-from-run-input`.
