@@ -101,8 +101,10 @@ input Contracts' job.
 
 `match.record` accepts column names of up to 64 ASCII letters, digits and
 underscores, starting with a letter or underscore. Unblocked matching is
-limited to 256 records (32,640 pairs). Larger inputs require scalar blocking
-keys of consistent type and a maximum of 32,640 candidate pairs summed over
+limited to 256 records (32,640 pairs). Non-null blocking keys must be strings,
+finite floats or integers in the inclusive range from −2⁵³ to 2⁵³. This keeps
+groups distinct if a nullable integer column becomes float64. Larger inputs
+require consistent key types and a maximum of 32,640 candidate pairs summed over
 the blocking rules, counting overlaps conservatively. Splink runs on an
 in-memory DuckDB connection with external access disabled.
 

@@ -66,8 +66,7 @@ def _bounded_blocks(records: Sequence[Mapping[str, Any]], fields: list[str]) -> 
     Splink combines the rules by union. Counting overlaps twice gives a
     conservative bound, without retaining the pairs themselves.
     """
-    if len(records) <= MAX_UNBLOCKED_RECORDS:
-        return True
+    count_pairs = len(records) > MAX_UNBLOCKED_RECORDS
     pairs = 0
     for field in fields:
         counts: dict[object, int] = {}
@@ -76,9 +75,20 @@ def _bounded_blocks(records: Sequence[Mapping[str, Any]], fields: list[str]) -> 
             key = record.get(field)
             if key is None:  # SQL equality does not match nulls.
                 continue
+            # Pandas can convert a nullable integer column to float64.
+            # Distinct groups must stay distinct after that conversion.
+            if (
+                isinstance(key, bool)
+                or not isinstance(key, str | int | float)
+                or (isinstance(key, int) and abs(key) > 2**53)
+                or (isinstance(key, float) and not math.isfinite(key))
+            ):
+                return False
+            if not count_pairs:
+                continue  # Even the full cross product is within the limit.
             if key_type is None:
                 key_type = type(key)
-            if not isinstance(key, str | int | float) or type(key) is not key_type:
+            if type(key) is not key_type:
                 return False  # A coercion could merge groups after the count.
             previous = counts.get(key, 0)
             pairs += previous
@@ -159,7 +169,8 @@ class RecordLinkage:
         if not _bounded_blocks(records, blocking_fields):
             return decline(
                 INVALID_PARAMETER,
-                "large inputs require consistently typed scalar blocking keys and "
+                "blocking keys must be strings, finite floats or integers within ±2^53. "
+                "Large inputs require consistent types and "
                 f"at most {MAX_CANDIDATE_PAIRS} candidate pairs across blocks",
             )
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from cruxible_provider_quant.linkage import MAX_UNBLOCKED_RECORDS
+from cruxible_provider_quant.linkage import MAX_UNBLOCKED_RECORDS, _bounded_blocks
 from cruxible_provider_quant.refusals import INVALID_PARAMETER
 
 from .conftest import call_entrypoint
@@ -71,6 +71,46 @@ def test_large_blocks_need_consistently_typed_scalar_keys(value: object) -> None
         for i in range(MAX_UNBLOCKED_RECORDS + 1)
     ]
     _invalid("match.record", payload)
+
+
+def test_nullable_integers_are_checked_before_dataframe_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_quant.linkage import RecordLinkage
+
+    monkeypatch.setattr(RecordLinkage, "_link", lambda *args: pytest.fail("started the join"))
+    payload = _payload("quant-linkage-strong-blocking")
+    template = payload["records"][0]
+    payload["blocking_fields"] = ["block"]
+    payload["records"] = [
+        {**template, "unique_id": str(i), "block": None if i == 0 else (1 << 62) + i}
+        for i in range(513)
+    ]
+    _invalid("match.record", payload)
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, float("nan"), float("inf"), -float("inf"), 2**53 + 1, -(2**53 + 1)]
+)
+@pytest.mark.parametrize("count", [2, MAX_UNBLOCKED_RECORDS + 1])
+def test_blocking_keys_must_survive_numeric_conversion(value: object, count: int) -> None:
+    records = [{"block": None}] * (count - 1) + [{"block": value}]
+    assert not _bounded_blocks(records, ["block"])
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_exact_nullable_integer_boundary_preserves_groups(sign: int) -> None:
+    payload = _payload("quant-linkage-strong-blocking")
+    template = payload["records"][0]
+    keys = [None, sign * 2**53, *(sign * (2**53 - i) for i in range(MAX_UNBLOCKED_RECORDS))]
+    payload["blocking_fields"] = ["block"]
+    payload["records"] = [
+        {**template, "unique_id": str(i), "block": key} for i, key in enumerate(keys)
+    ]
+    payload["threshold_match_probability"] = 0.0
+    result = call_entrypoint("match.record", payload)
+    assert result.output is not None
+    assert result.output["candidate_pair_count"] == 1
 
 
 def test_selective_blocking_allows_more_records() -> None:
