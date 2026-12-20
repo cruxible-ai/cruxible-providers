@@ -299,5 +299,8 @@ jobs:
       - name: Fetch the browser build, when the extra is a browser
         if: matrix.extra == 'browser'
         run: .engine-venv/bin/python -m playwright install --with-deps chromium
+      - name: Stage Docling models before offline conversion
+        if: matrix.extra == 'docling'
+        run: .engine-venv/bin/docling-tools models download layout tableformer rapidocr
       - name: Run the engine lane for this package
         run: .engine-venv/bin/python -m pytest -m engine packages/${{ matrix.package }}/tests -q
