@@ -78,3 +78,30 @@ def test_docling_reports_typed_refusals(converter: Mock, error: Exception, code:
     with pytest.raises(Declined) as caught:
         DoclingMarkdownEngine().convert(b"bytes", filename="file.pdf", media_type="application/pdf")
     assert caught.value.code == code
+
+
+@pytest.mark.parametrize("missing_directory", [True, False])
+def test_docling_missing_local_artifacts_are_typed_even_with_string_paths(
+    converter: Mock, tmp_path: Path, missing_directory: bool
+) -> None:
+    models = tmp_path / "weights" if missing_directory else tmp_path
+    sys.modules["docling.datamodel.settings"].settings.artifacts_path = str(models)
+    converter.return_value.convert.side_effect = (
+        RuntimeError("no models") if missing_directory else FileNotFoundError("missing weight")
+    )
+    with pytest.raises(Declined) as caught:
+        DoclingMarkdownEngine().convert(b"bytes", filename="file.pdf", media_type="application/pdf")
+    assert caught.value.code == "engine_unavailable"
+    assert (
+        converter.call_args.kwargs["format_options"]["pdf"].pipeline_options.artifacts_path
+        == models
+    )
+
+
+def test_unrelated_runtime_error_with_present_models_is_not_hidden(
+    converter: Mock, tmp_path: Path
+) -> None:
+    sys.modules["docling.datamodel.settings"].settings.artifacts_path = str(tmp_path)
+    converter.return_value.convert.side_effect = RuntimeError("conversion bug")
+    with pytest.raises(RuntimeError, match="conversion bug"):
+        DoclingMarkdownEngine().convert(b"bytes", filename="file.pdf", media_type="application/pdf")

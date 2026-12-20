@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from io import BytesIO
+from pathlib import Path
 from typing import Any, Protocol
 
 from cruxible_provider_runtime.errors import decline
@@ -211,7 +212,11 @@ class DoclingMarkdownEngine:
         stream = DocumentStream(name=filename, stream=BytesIO(data))
         # Use the operator's model directory or the docling-tools download
         # location. A missing local model must not trigger a first-use download.
-        models = settings.artifacts_path or settings.cache_dir / "models"
+        models = (
+            Path(settings.artifacts_path)
+            if settings.artifacts_path
+            else Path(settings.cache_dir) / "models"
+        )
         options = PdfPipelineOptions(
             enable_remote_services=False, allow_external_plugins=False, artifacts_path=models
         )
@@ -227,8 +232,8 @@ class DoclingMarkdownEngine:
             )
         except ConversionError as exc:
             raise decline(PROVIDER_DECLINED, "Docling could not convert this document") from exc
-        except RuntimeError as exc:
-            if models.is_dir():
+        except (FileNotFoundError, RuntimeError) as exc:
+            if not isinstance(exc, FileNotFoundError) and models.is_dir():
                 raise
             raise decline(
                 ENGINE_UNAVAILABLE,
@@ -336,7 +341,6 @@ class PaddleOcrEngine:
 
     def read(self, data: bytes, *, filename: str, language: str) -> OcrResult:
         import tempfile
-        from pathlib import Path
 
         language = ocr_language(language or self._language)
         _check_image(data)
