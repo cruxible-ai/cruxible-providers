@@ -232,3 +232,51 @@ def test_a_chain_that_never_settles_refuses_instead_of_running_forever() -> None
 
     assert exc.value.code == REDIRECT_LIMIT
     assert len(origins.seen) == MAX_REDIRECTS + 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["https://marker:marker@b.example/doc", "//marker@a.example/doc", "https://b.example:marker/"],
+)
+def test_invalid_redirects_and_userinfo_are_refused_without_echoing(location: str) -> None:
+    origins = _Origins({"a.example": _redirect(location)})
+    with _client(origins, EgressRecorder()) as client, pytest.raises(Declined) as exc:
+        client.get(FIRST, cap_bytes=CAP_BYTES)
+    assert exc.value.code == "provider_declined"
+    assert "marker" not in repr(exc.value.refusal)
+    assert len(origins.seen) == 1
+
+
+@pytest.mark.parametrize("destination", ["/next", "https://sub.a.example/next"])
+def test_redirects_do_not_replay_response_cookies(destination: str) -> None:
+    seen = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        if request.url.path == "/doc":
+            return httpx.Response(
+                302,
+                headers={
+                    "location": destination,
+                    "set-cookie": "sample=1; Domain=a.example; Path=/",
+                },
+            )
+        return _document()
+
+    with RecordingClient(
+        EgressRecorder(), timeout_seconds=1, transport=httpx.MockTransport(handle)
+    ) as client:
+        assert client.get(FIRST, cap_bytes=CAP_BYTES).body == ANSWER
+    assert seen == [None, None]
+
+
+def test_http_clients_ignore_ambient_proxy_and_trust_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_web.addresses import AddressGuard
+
+    monkeypatch.setenv("SSL_CERT_FILE", "/missing-test-trust-store")
+    monkeypatch.setenv("HTTPS_PROXY", "invalid://test-proxy")
+    for guard in (None, AddressGuard()):
+        with RecordingClient(EgressRecorder(), timeout_seconds=1, guard=guard) as client:
+            assert not client._client.trust_env

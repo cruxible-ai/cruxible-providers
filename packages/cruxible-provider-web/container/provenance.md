@@ -41,6 +41,12 @@ acceptance and no warning mode.
 
 ## Build arguments
 
+Run the build from `packages/cruxible-provider-web`. The parent directory
+supplies the runtime source referenced by the lock. For `web.render.dom`,
+add `--build-arg PROVIDER_EXTRAS=browser` to install the locked Playwright
+package, Chromium headless shell and its system libraries. Publish that image
+under its own digest.
+
 ```sh
 docker build \
   --build-arg BASE_IMAGE_DIGEST="sha256:<base>" \
@@ -48,7 +54,7 @@ docker build \
   --build-arg PROVIDER_ARTIFACT_DIGEST="sha256:<artifact>" \
   --build-arg MATERIALIZATION_DIGEST="sha256:<materialization>" \
   --build-arg BUILDER_IDENTITY="<workflow-ref>@<runner>" \
-  -f container/Dockerfile .
+  -f container/Dockerfile ..
 ```
 
 Both the base image and the `uv` installer image are pinned by digest. An

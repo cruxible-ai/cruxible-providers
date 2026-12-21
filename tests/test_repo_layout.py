@@ -289,6 +289,20 @@ def test_every_provider_image_enters_through_the_secret_shim(package: Path) -> N
     assert "ENTRYPOINT []" not in text
 
 
+def test_browser_image_provisions_chromium_before_dropping_privileges() -> None:
+    dockerfile = REPO_ROOT / "packages/cruxible-provider-web/container/Dockerfile"
+    build, final = dockerfile.read_text().rsplit("FROM ", 1)
+    assert "COPY cruxible-provider-runtime/src" in build
+    assert "uv sync --locked --no-dev --no-editable" in build
+    before_user, _ = final.split("USER 10001")
+    assert 'ARG PROVIDER_EXTRAS=""' in before_user
+    assert "PLAYWRIGHT_BROWSERS_PATH=/opt/provider/browsers" in before_user
+    browser_only = before_user.split('if [ "$PROVIDER_EXTRAS" = "browser" ]; then')[1].split("fi")[
+        0
+    ]
+    assert "playwright install --with-deps --only-shell chromium" in browser_only
+
+
 def test_no_source_file_names_a_person() -> None:
     """Attribution is by role. Public artifacts carry no personal names."""
 
@@ -358,14 +372,19 @@ PROVIDER_PYPROJECTS = [
 def test_every_provider_requires_the_protocol_2_runtime(pyproject: Path) -> None:
     """A provider that admits an older runtime admits one that cannot run it.
 
-    The floor is the runtime's own minor line: a schema-3 registration and a
-    protocol-2.0 operation need exactly the runtime that reads them. The
-    template is held to the same floor, because a package copied from it
-    inherits the requirement.
+    The floor is a release on the runtime's own minor line: a schema-3
+    registration and a protocol-2.0 operation need exactly the runtime that
+    reads them. A security patch may raise it within that line. Every package
+    and the template name the same floor, because a package copied from the
+    template inherits the requirement.
     """
 
     runtime = tomllib.loads(
         (PACKAGES / "cruxible-provider-runtime" / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]
-    major, minor, _patch = runtime.split(".")
-    assert _runtime_requirement(pyproject) == f">={major}.{minor}.0"
+    current = tuple(int(part) for part in runtime.split("."))
+    requirement = _runtime_requirement(pyproject)
+    assert requirement.startswith(">=")
+    floor = tuple(int(part) for part in requirement.removeprefix(">=").split("."))
+    assert floor[:2] == current[:2] and floor <= current
+    assert {_runtime_requirement(path) for path in PROVIDER_PYPROJECTS} == {requirement}

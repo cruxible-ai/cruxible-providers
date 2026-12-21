@@ -459,6 +459,11 @@ def _open_secret_path(path: str) -> int:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ShimRefusalError(ShimRefusal.SECRET_PATH_UNREADABLE)
+        # A different uid may deliver via a shared group. Group members
+        # may read that file, but must not be able to replace its contents.
+        forbidden = 0o077 if info.st_uid == os.geteuid() else 0o027
+        if info.st_mode & forbidden:
+            raise ShimRefusalError(ShimRefusal.SECRET_PATH_NOT_EXCLUSIVE)
         magic = filesystem_magic(fd)
         if magic is None:
             raise ShimRefusalError(ShimRefusal.SECRET_PATH_UNVERIFIABLE)
@@ -663,6 +668,7 @@ def _seal(fd: int) -> None:
         getattr(fcntl, "F_SEAL_WRITE", 0)
         | getattr(fcntl, "F_SEAL_SHRINK", 0)
         | getattr(fcntl, "F_SEAL_GROW", 0)
+        | getattr(fcntl, "F_SEAL_SEAL", 0)
     )
     with contextlib.suppress(OSError):
         fcntl.fcntl(fd, add_seals, seals)

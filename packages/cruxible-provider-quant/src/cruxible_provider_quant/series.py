@@ -17,7 +17,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-__all__ = ["Series", "parse_series"]
+__all__ = ["MAX_SEASON_LENGTH", "Series", "parse_series"]
+
+# Covers a full year of daily observations, including leap years.
+MAX_SEASON_LENGTH = 366
 
 
 @dataclass(frozen=True)

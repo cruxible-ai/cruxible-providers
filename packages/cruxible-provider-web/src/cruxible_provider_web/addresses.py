@@ -35,9 +35,8 @@ SNI and certificate verification keep using the name.
 
 That pinning holds for the HTTP client ``web.fetch`` and ``web.fetch.pages``
 use. A browser opens its own sockets, so for ``web.render.dom`` the guard checks
-the URL the run names before the browser navigates and the address the browser
-reports for the main-frame response it returns (:func:`.browser.drive_page`);
-it cannot pin what the browser connects to in between.
+routed requests, redirected URLs and response addresses (:func:`.browser.drive_page`).
+Chromium still resolves names independently.
 
 ``search.web`` is not guarded: it talks to a SearXNG instance the operator
 configured, which may legitimately be local.
@@ -49,6 +48,7 @@ import socket
 from collections.abc import Callable, Sequence
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpcore
 import httpx
@@ -67,6 +67,7 @@ __all__ = [
     "Resolver",
     "address_class",
     "literal_address",
+    "require_http_url",
     "system_resolver",
 ]
 
@@ -234,6 +235,26 @@ def _is_local_name(host: str) -> bool:
     return name in LOCAL_NAMES or name.endswith(LOCAL_SUFFIXES)
 
 
+def require_http_url(value: object) -> str:
+    """Reject invalid authorities and userinfo without echoing a credential."""
+
+    if isinstance(value, str):
+        try:
+            parts = urlsplit(value)
+            if (
+                parts.scheme in _DEFAULT_PORTS
+                and parts.hostname
+                and parts.port != 0
+                and parts.username is None
+                and parts.password is None
+                and "\\" not in parts.netloc
+            ):
+                return value
+        except ValueError:
+            pass
+    raise decline(PROVIDER_DECLINED, "a valid HTTP or HTTPS URL without userinfo is required")
+
+
 class AddressGuard:
     """Vets targets before anything is sent, and remembers what it vetted.
 
@@ -254,13 +275,23 @@ class AddressGuard:
         exactly as the client would have reported it, not a refusal.
         """
 
-        parsed = httpx.URL(url)
+        # Check literal addresses before httpx rejects noncanonical IPv4
+        # spellings. The transport still pins the host as httpx parsed it.
+        supplied = urlsplit(require_http_url(url)).hostname or ""
+        literal = literal_address(supplied)
+        if literal is not None:
+            self.judge(url, supplied, literal)
+        try:
+            parsed = httpx.URL(url)
+        except httpx.InvalidURL as exc:
+            raise decline(PROVIDER_DECLINED, "invalid HTTP URL") from exc
         host = parsed.raw_host.decode("ascii").lower()
         if not host:
             raise decline(PROVIDER_DECLINED, "the url names no host", url=url)
         literal = literal_address(host)
         if literal is not None:
-            self.judge(url, host, literal)
+            if host != supplied:
+                self.judge(url, host, literal)
             addresses: tuple[str, ...] = (str(literal),)
         elif _is_local_name(host):
             raise _refusal(url, host, address=None, verdict="local_name")

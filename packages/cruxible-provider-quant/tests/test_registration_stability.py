@@ -90,9 +90,7 @@ def test_each_operation_declares_exactly_the_refusals_its_implementation_returns
     returned = {getattr(refusals_module, name) for name in named} | SHARED_REFUSALS
     declared = package_registration().operation(operation).refusals
     assert set(declared) == returned
-    assert set(declared) <= set(refusals_module.QUANT_DECLINES) | set(
-        refusals_module.INTEGRITY_REFUSALS
-    )
+    assert set(declared) <= set(refusals_module.QUANT_DECLINES)
 
 
 ABSORBABLE = frozenset(refusals_module.QUANT_DECLINES) - {"non_finite_result"}

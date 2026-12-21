@@ -204,7 +204,7 @@ def test_a_name_resolving_to_a_blocked_address_refuses(address: str, expected: s
 
 @pytest.mark.parametrize(
     "host",
-    ["127.1", "2130706433", "0x7f.1", "0x7f000001", "017700000001"],
+    ["127.1", "2130706433", "0x7f.1", "0x7f000001", "017700000001", "0177.0.0.1"],
 )
 def test_shorthand_ipv4_spellings_are_read_as_the_address_they_are(host: str) -> None:
     with pytest.raises(Declined) as exc:
@@ -780,3 +780,9 @@ def test_a_one_page_private_target_is_the_call_s_refusal_with_production_default
     assert result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
     assert result.refusal.detail["address_class"] == "private"
     assert context.egress.observed() == []
+
+
+def test_an_invalid_httpx_host_is_a_typed_refusal() -> None:
+    with pytest.raises(Declined) as exc:
+        AddressGuard(_resolver()).vet("http://256.0.0.1/")
+    assert exc.value.code == "provider_declined"

@@ -255,12 +255,15 @@ python -m cruxible_provider_runtime.container_entry \
 | `--secret-path <path>` | A file on a **tmpfs/ramfs** mount inside the container | Opens it (`O_NOFOLLOW`, `O_NONBLOCK`), refuses anything that is not a regular file on a memory-backed mount with exactly one name, refuses a bundle over the cap, **unlinks the path**, then reads it bounded into an anonymous in-memory copy |
 | `--secret-pipe-fd <n>` | A one-shot pipe, written and left open on descriptor *n* | Drains it under the same bounded read and re-delivers the bytes the same way, so what the child reads has an end |
 
+For path delivery, use mode `0600` for the same UID. A different UID can use
+`0640` with a shared group. The shim refuses group writes and all world access.
+
 Both end in the same thing: an anonymous descriptor carrying a copy of the
 bundle, which is what the child inherits on the fixed number. Path mode copies
-rather than passing the file's own descriptor on purpose — `fstat` measures the
-file at one instant, the child's reader has no cap of its own, and a writer
-still holding the unlinked inode would otherwise decide where the child's EOF
-is.
+so a writer still holding the unlinked inode cannot change the child's
+input. The child independently caps the bundle at 64 KiB and closes the
+descriptor before importing any provider. It caps the run context on stdin at
+64 MiB, allowing a 32 MiB Capture with its base64 transport and metadata.
 
 Neither delivery leaves anything readable behind. The path is unlinked before
 the exec, and the shim refuses rather than exec'ing unless the inode had exactly
@@ -318,7 +321,7 @@ up. The line is `shim_refused: <code>`, and the codes are closed:
 | `secret_path_not_memory_backed` | The path's mount is not tmpfs or ramfs |
 | `secret_path_unverifiable` | The filesystem type could not be read at all (see the platform note below) |
 | `secret_path_unreadable` | Missing, a symlink, or not a regular file — a FIFO, directory, socket or device included |
-| `secret_path_not_exclusive` | The bundle had a second name before the unlink, or still had one after it |
+| `secret_path_not_exclusive` | The bundle permissions were too broad, it had a second name before the unlink, or it still had one after it |
 | `secret_bundle_too_large` | Over `MAX_SECRET_BUNDLE_BYTES` (64 KiB), the same rule `secrets` enforces, one process earlier |
 | `secret_pipe_fd_invalid` | Not an open pipe, a standard stream, or a number no descriptor could have |
 | `secret_pipe_timeout` | The delivery did not reach its end inside the deadline |
@@ -340,9 +343,10 @@ portable delivery.
 
 ### What the executor owes
 
-1. **Deliver on memory, never on a mount.** A tmpfs file or a one-shot pipe. A
-   bind-mounted secret file is not a delivery this shim will accept, and the
-   no-host-mounts rule excludes it before the shim ever sees it.
+1. **Use a private tmpfs file or a one-shot pipe.** For a file owned by
+   the shim's effective user, use mode 0600. Group access is allowed only
+   when the owner differs. The shim rejects all world permissions. The
+   executor must exclude host bind mounts.
 2. **Deliver on a mount private to this run, and writable by nothing else.**
    This is the obligation the shim cannot check for you. *Memory-backed is not
    private.* `fstatfs` answers "is this tmpfs or ramfs", and a `/dev/shm` shared

@@ -444,3 +444,215 @@ def test_the_harness_still_observes_a_missing_secret_ref(provider_root: Path) ->
     assert envelope.refusal is not None
     assert envelope.refusal.code == RefusalCode.UNRESOLVED_SECRET_REF
     assert envelope.refusal.detail["refs"] == ["absent"]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("kind", ["pipe", "file"])
+def test_fixed_channel_is_closed_before_import(
+    provider_root: Path, declared: bool, kind: str
+) -> None:
+    """Exercise fd 3 in a fresh interpreter, leaving pytest's own descriptors alone."""
+
+    (provider_root / "channel_probe.py").write_text(
+        """
+import os
+from cruxible_provider_runtime.provider_api import ProviderResult
+
+try:
+    os.fstat(3)
+except OSError:
+    pass
+else:
+    raise RuntimeError("channel still open at import")
+
+class Probe:
+    operations = ("sample.echo",)
+    def __call__(self, context):
+        return ProviderResult.ok({"refs": sorted(context.secrets)})
+""",
+        encoding="utf-8",
+    )
+    document = _context("sample.echo", "Probe")
+    document["entrypoint"] = "channel_probe:Probe"
+    if declared:
+        document["secret_channel"] = {"fd": 3, "refs": [{"ref": "token"}]}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, sys
+from cruxible_provider_runtime import child
+payload = b'{"token":"test-channel-value"}'
+if sys.argv[1] == "pipe":
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, payload)
+    os.close(write_fd)
+else:
+    read_fd = os.open("bundle", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.write(read_fd, payload)
+    os.lseek(read_fd, 0, os.SEEK_SET)
+if read_fd != 3:
+    os.dup2(read_fd, 3)
+    os.close(read_fd)
+os.set_inheritable(3, True)
+read = child.read_secrets
+def checked_read(fd):
+    assert not os.get_inheritable(fd)
+    return read(fd)
+child.read_secrets = checked_read
+raise SystemExit(child.main())
+""",
+            kind,
+        ],
+        cwd=provider_root,
+        input=json.dumps(document).encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        check=True,
+        timeout=15,
+    )
+    envelope = parse_result_envelope(completed.stdout)
+    assert envelope.output == {"refs": ["token"] if declared else []}
+
+
+@pytest.mark.parametrize("inheritable", [False, True])
+def test_runpy_wrapper_keeps_its_fd3_lease_socket(provider_root: Path, inheritable: bool) -> None:
+    """Core creates the listener in-process before running the harness."""
+
+    (provider_root / "lease_probe.py").write_text(
+        """
+from __main__ import echo_lease
+from cruxible_provider_runtime.provider_api import ProviderResult
+
+echo_lease()
+
+class Probe:
+    operations = ("sample.echo",)
+
+    def __call__(self, context):
+        echo_lease()
+        return ProviderResult.ok({})
+""",
+        encoding="utf-8",
+    )
+    document = _context("sample.echo", "Probe")
+    document["entrypoint"] = "lease_probe:Probe"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import runpy, socket, sys
+
+def echo_lease():
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect("lease.sock")
+        connection, _ = listener.accept()
+        with connection:
+            connection.sendall(b"ok")
+        assert client.recv(2) == b"ok"
+
+with socket.socket(socket.AF_UNIX) as listener:
+    assert listener.fileno() == 3
+    listener.set_inheritable(sys.argv[1] == "True")
+    listener.settimeout(2)
+    listener.bind("lease.sock")
+    listener.listen()
+    try:
+        runpy.run_module("cruxible_provider_runtime.child", run_name="__main__")
+    finally:
+        echo_lease()
+""",
+            str(inheritable),
+        ],
+        cwd=provider_root,  # Keep the Unix socket name short even in a deep checkout.
+        input=json.dumps(document).encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert parse_result_envelope(completed.stdout).status == "ok"
+
+
+def test_import_failure_is_redacted(provider_root: Path) -> None:
+    from cruxible_provider_runtime.secrets import REDACTION_PLACEHOLDER, open_secret_channel
+
+    marker = "test-import-marker"
+    (provider_root / "import_failure.py").write_text(
+        f"raise ImportError({marker!r})", encoding="utf-8"
+    )
+    document = _context("sample.echo", "Echo")
+    document["entrypoint"] = "import_failure:Echo"
+    with open_secret_channel({"token": marker}) as fd:
+        document["secret_channel"] = {"fd": fd, "refs": [{"ref": "token"}]}
+        completed = subprocess.run(
+            [sys.executable, "-m", CHILD_MODULE],
+            input=json.dumps(document).encode(),
+            capture_output=True,
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root))),
+            },
+            pass_fds=(fd,),
+            check=True,
+            timeout=15,
+        )
+    assert marker.encode() not in completed.stdout
+    refusal = parse_result_envelope(completed.stdout).refusal
+    assert refusal is not None
+    assert refusal.detail["detail_message"] == REDACTION_PLACEHOLDER
+
+
+def test_runpy_wrapper_finally_runs_after_the_envelope(provider_root: Path) -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import runpy, sys
+try:
+    runpy.run_module("cruxible_provider_runtime.child", run_name="__main__")
+finally:
+    print("wrapper cleanup", file=sys.stderr)
+""",
+        ],
+        input=json.dumps(_context("sample.upper", "Cases")).encode(),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        check=True,
+        timeout=15,
+    )
+    assert parse_result_envelope(completed.stdout).status == "ok"
+    assert b"wrapper cleanup" in completed.stderr
+
+
+@pytest.mark.parametrize("oversize", [True, False])
+def test_child_bounds_stdin_and_checks_an_incomplete_entrypoint(
+    provider_root: Path, oversize: bool
+) -> None:
+    document = _context("sample.upper", "Cases")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from cruxible_provider_runtime import child; "
+            "child.MAX_RUN_CONTEXT_BYTES = 1024; raise SystemExit(child.main())",
+            "--entrypoint",
+        ],
+        input=json.dumps(document).encode() + (b" " * 1024 if oversize else b""),
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(RUNTIME_SRC), str(provider_root)))},
+        check=True,
+        timeout=15,
+    )
+    envelope = parse_result_envelope(completed.stdout)
+    assert envelope.refusal is not None
+    assert envelope.refusal.code == RefusalCode.PROVIDER_PROTOCOL_VIOLATION
+    if oversize:
+        assert envelope.refusal.detail["limit_bytes"] == 1024
+    else:
+        assert envelope.run_id == document["run_id"]
+        assert "--entrypoint requires a value" in envelope.refusal.message

@@ -18,6 +18,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from cruxible_provider_runtime.egress import EgressRecorder
@@ -173,6 +174,11 @@ class _FakePage:
         url_after: str | None = None,
         while_read: Callable[[_FakePage], None] | None = None,
     ) -> None:
+        self.context = Mock(wraps=self)
+        self.context.on.side_effect = self.on_context
+        self._context_handlers: dict[str, list[Callable[[Any], None]]] = {}
+        self.session = Mock()
+        self.routes: list[Mock] = []
         self._html = html
         self._contacts = list(contacts)
         self._handlers: dict[str, list[Callable[[Any], None]]] = {}
@@ -187,13 +193,41 @@ class _FakePage:
         self.url = "about:blank"
         self.order: list[str] = []
 
+    def route(self, pattern: str, handler: Callable[[Any], None]) -> None:
+        assert pattern == "**/*"
+        self._route = handler
+
+    def route_web_socket(self, pattern: str, handler: Callable[[Any], None]) -> None:
+        assert pattern == "**/*"
+        self._socket = handler
+
+    def new_cdp_session(self, page: _FakePage) -> Mock:
+        assert page is self
+        return self.session
+
+    def evaluate(self, expression: str, arg: int) -> str | None:
+        assert "TextEncoder" in expression
+        html = self.content()
+        return html if len(html.encode()) <= arg else None
+
     def on(self, event: str, handler: Callable[[Any], None]) -> None:
         if event not in PLAYWRIGHT_PAGE_EVENTS:
             raise AssertionError(f"a Playwright page emits no {event!r} event")
         self.order.append(event)
         self._handlers.setdefault(event, []).append(handler)
 
+    def on_context(self, event: str, handler: Callable[[Any], None]) -> None:
+        assert event in {"page", "request", "response"}
+        self.order.append(f"context.{event}")
+        self._context_handlers.setdefault(event, []).append(handler)
+
+    def emit_context(self, event: str, payload: Any) -> None:
+        for handler in self._context_handlers.get(event, []):
+            handler(payload)
+
     def emit(self, event: str, payload: Any) -> None:
+        if event in {"request", "response"}:
+            self.emit_context(event, payload)
         for handler in self._handlers.get(event, []):
             handler(payload)
 
@@ -202,7 +236,19 @@ class _FakePage:
         self.order.append("goto")
         self.url = url
         for event, contacted in [("request", url), *self._contacts]:
-            self.emit(event, _Event(contacted))
+            if event == "request" and not contacted.startswith("data:"):
+                route = Mock()
+                route.request.url = contacted
+                route.request.frame.page = self
+                self.routes.append(route)
+                self._route(route)
+                if route.abort.called:
+                    continue
+                route.continue_.assert_called_once()
+            if event == "response":
+                self.emit(event, _FakeResponse(contacted, 200, request=_FakeRequest(False)))
+            else:
+                self.emit(event, _Event(contacted))
         for document in self._documents:
             self.emit("response", document)
             if document.request.navigation and document.request.frame.parent_frame is None:
@@ -226,7 +272,9 @@ class _PageRenderer:
         self._page = page
         self._guard = guard or _guard()
 
-    def render(self, url: str, *, timeout_seconds: float, recorder: EgressRecorder) -> RenderedPage:
+    def render(
+        self, url: str, *, timeout_seconds: float, recorder: EgressRecorder, max_bytes: int
+    ) -> RenderedPage:
         return drive_page(
             self._page,
             url,
@@ -234,6 +282,7 @@ class _PageRenderer:
             recorder=recorder,
             engine=self.name,
             guard=self._guard,
+            max_bytes=max_bytes,
         )
 
 
@@ -290,7 +339,13 @@ def test_the_hooks_are_attached_before_the_navigation() -> None:
     result, _ = _run(page)
     assert result.status == "ok", result
     assert page.order[-1] == "goto"
-    assert set(page.order[:-1]) == {"request", "response", "websocket"}
+    assert set(page.order[:-1]) == {
+        "context.page",
+        "context.request",
+        "context.response",
+        "response",
+        "websocket",
+    }
 
 
 def test_every_hook_is_on_an_event_a_playwright_page_emits() -> None:
@@ -447,7 +502,7 @@ def test_a_later_document_from_a_private_address_is_never_read() -> None:
         while_read=lambda page: read.append(page.url),
     )
     result, _ = _run(page)
-    _declined_unpaired(result)
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
     assert read == []
 
 
@@ -546,11 +601,7 @@ def test_a_navigation_without_a_response_assembled_nothing_to_capture() -> None:
 
 # -- the private-address guard ----------------------------------------------
 #
-# A browser opens its own sockets, so the guard is applied where this adapter
-# can apply it: to the URL the run names, before the browser goes there, and to
-# the address the browser reports for the main-frame response it returns. What
-# the browser contacts in between is recorded and not vetted; these tests pin
-# down both halves of that statement.
+# Check the request before sending and the serving address before capture.
 
 
 @pytest.mark.parametrize(
@@ -646,6 +697,66 @@ def test_a_main_frame_served_from_a_private_address_is_not_captured(
     assert served_html == []
 
 
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("http://second.example/report", SETTLED),
+        ("http://second.example:80/report", SETTLED),
+        ("http://second.example:8080/report?q=1", "https://second.example:8080/report?q=1"),
+    ],
+)
+def test_synthetic_hsts_upgrade_has_no_peer(source: str, target: str) -> None:
+    redirect = _FakeResponse(
+        source, 307, {"Non-Authoritative-Reason": "HSTS", "Location": target}, server_address=None
+    )
+    served = _FakeResponse(target, 200)
+    page = _page(contacts=[], response=served, documents=[redirect, served])
+    result, _ = _run(page, input={"url": source})
+    assert result.status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "source", "target"),
+    [
+        (302, "hsts", "http://second.example/report", SETTLED),
+        (307, "", "http://second.example/report", SETTLED),
+        (307, "other", "http://second.example/report", SETTLED),
+        (307, "hsts", "http://first.example/report", SETTLED),
+        (307, "hsts", SETTLED, SETTLED),
+        (307, "hsts", "http://second.example/report", "http://second.example/report"),
+        (307, "hsts", "http://second.example/report", SETTLED + "?changed"),
+        (307, "hsts", "http://second.example/report", "https://second.example:8080/report"),
+        (307, "hsts", "http://second.example/report", ""),
+        (307, "hsts", "http://second.example/report", "https://[invalid"),
+    ],
+)
+def test_other_redirects_require_a_peer(status: int, reason: str, source: str, target: str) -> None:
+    redirect = _FakeResponse(
+        source,
+        status,
+        {"non-authoritative-reason": reason, "location": target},
+        server_address=None,
+    )
+    served = _FakeResponse(SETTLED, 200)
+    result, _ = _run(_page(response=served, documents=[redirect, served]))
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+
+
+@pytest.mark.parametrize("private_redirect", [True, False])
+def test_hsts_headers_never_exempt_a_real_peer(private_redirect: bool) -> None:
+    redirect = _FakeResponse(
+        "http://second.example/report",
+        307,
+        {"non-authoritative-reason": "hsts", "location": SETTLED},
+        server_address="10.0.0.7" if private_redirect else None,
+    )
+    served = _FakeResponse(
+        SETTLED, 200, server_address=PUBLIC_V4 if private_redirect else "10.0.0.7"
+    )
+    result, _ = _run(_page(response=served, documents=[redirect, served]))
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+
+
 @pytest.mark.parametrize("served", [None, "", "not-an-address"])
 def test_a_main_frame_without_a_readable_server_address_is_declined(served: str | None) -> None:
     page = _page(response=_FakeResponse(url=SETTLED, status=200, server_address=served))
@@ -655,18 +766,175 @@ def test_a_main_frame_without_a_readable_server_address_is_declined(served: str 
     assert result.refusal.detail == {"url": REQUESTED, "engine": "playwright"}
 
 
-def test_what_the_browser_contacts_in_between_is_recorded_not_vetted() -> None:
-    """The stated limit of the browser path, held so a reader cannot over-read it.
+@pytest.mark.parametrize(
+    ("target", "code"),
+    [
+        ("http://10.0.0.7/internal.js", PRIVATE_OR_INTERNAL_ADDRESS),
+        ("file:///resource", PROVIDER_DECLINED),
+        ("https://user@example.com/", PROVIDER_DECLINED),
+    ],
+)
+def test_unapproved_subresources_are_aborted(target: str, code: str) -> None:
+    page = _page(contacts=[("request", target)])
+    result, _ = _run(page)
+    assert result.refusal is not None and result.refusal.code == code
+    page.routes[-1].abort.assert_called_once_with("blockedbyclient")
+    page.routes[-1].continue_.assert_not_called()
+    assert result.output is None
 
-    A subresource on a private address is not refused: the browser sends it
-    itself. It is recorded, and the page served from a public address is
-    captured.
-    """
 
-    page = _page(contacts=[("request", "http://10.0.0.7/internal.js")])
-    result, recorder = _run(page)
-    assert result.status == "ok", result
-    assert "http://10.0.0.7" in recorder.observed()
+@pytest.mark.parametrize("kind", ["redirect", "iframe", "fetch", "during-read"])
+def test_every_response_must_have_a_public_peer(kind: str) -> None:
+    served = _FakeResponse(SETTLED, 200)
+    other = _FakeResponse(
+        SETTLED,
+        302 if kind == "redirect" else 200,
+        server_address="10.0.0.7",
+        request=_FakeRequest(
+            navigation=kind in {"redirect", "iframe"},
+            frame=_FakeFrame(MAIN_FRAME) if kind == "iframe" else MAIN_FRAME,
+        ),
+    )
+    page = _page(
+        response=served,
+        documents=[served] if kind == "during-read" else [other, served],
+        while_read=lambda page: page.emit("response", other) if kind == "during-read" else None,
+    )
+    result, _ = _run(page)
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+    assert result.output is None
+
+
+def test_browser_refuses_a_rebound_request_before_continuing_it() -> None:
+    answers = iter([(PUBLIC_V4,), (PUBLIC_V4,), ("10.0.0.7",)])
+    guard = AddressGuard(lambda host, port: next(answers))
+    page = _page(contacts=[("request", REQUESTED)])
+    result = WebRenderDom(renderer=_PageRenderer(page, guard))(_context())
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+    page.routes[-1].abort.assert_called_once()
+
+
+class TargetClosedError(Exception):
+    """Same public failure as Playwright when a target disappears mid-callback."""
+
+
+@pytest.mark.parametrize("intercept", ["route", "redirect"])
+@pytest.mark.parametrize("blocked", [True, False])
+@pytest.mark.parametrize("error", [RuntimeError("Invalid InterceptionId."), TargetClosedError()])
+def test_cancelled_interception_preserves_the_original_decision(
+    intercept: str, blocked: bool, error: Exception
+) -> None:
+    target = "http://10.0.0.7/cancelled" if blocked else "https://cdn.example/cancelled"
+
+    def cancelled(page: _FakePage) -> None:
+        if intercept == "route":
+            route = Mock()
+            route.request.url = target
+            route.request.frame.page = page
+            route.request.is_navigation_request.return_value = False
+            action = route.abort if blocked else route.continue_
+            action.side_effect = error
+            page._route(route)
+            action.assert_called_once()
+        else:
+            paused = page.session.on.call_args.args[1]
+            page.session.send.side_effect = error
+            paused({"requestId": "2", "redirectedRequestId": "1", "request": {"url": target}})
+            command = "Fetch.failRequest" if blocked else "Fetch.continueRequest"
+            assert page.session.send.call_args.args[0] == command
+
+    result, _ = _run(_page(while_read=cancelled))
+    if blocked:
+        assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+    else:
+        assert result.status == "ok"
+
+
+def test_unexpected_interception_failures_are_visible() -> None:
+    def broken(page: _FakePage) -> None:
+        paused = page.session.on.call_args.args[1]
+        page.session.send.side_effect = RuntimeError("unexpected protocol error")
+        paused({"requestId": "2"})
+
+    with pytest.raises(RuntimeError, match="unexpected protocol error"):
+        _run(_page(while_read=broken))
+
+
+def test_popup_is_closed_and_context_contacts_are_recorded() -> None:
+    popup = Mock()
+
+    def opening(page: _FakePage) -> None:
+        page.emit_context("request", _Event("https://popup.example/open"))
+        page.emit_context("response", _FakeResponse("https://redirect.example/next", 200))
+        page.emit_context("page", popup)
+
+    result, recorder = _run(_page(while_read=opening))
+    popup.close.assert_called_once()
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "popup" in result.refusal.message
+    assert {"https://popup.example", "https://redirect.example"} <= set(recorder.observed())
+
+
+@pytest.mark.parametrize(
+    ("navigation", "missing_frame"),
+    [(True, False), (False, False), (False, True)],
+    ids=["popup-navigation", "popup-subresource", "frameless-request"],
+)
+def test_non_page_requests_are_aborted_before_their_first_response(
+    navigation: bool, missing_frame: bool
+) -> None:
+    route = Mock()
+    route.request.is_navigation_request.return_value = navigation
+    route.request.url = "https://popup.example/open"
+
+    def opening(page: _FakePage) -> None:
+        if missing_frame:
+            type(route.request).frame = property(
+                lambda _self: (_ for _ in ()).throw(RuntimeError("no frame"))
+            )
+        else:
+            route.request.frame.page = Mock()
+        page._route(route)
+
+    result, _ = _run(_page(while_read=opening))
+    route.abort.assert_called_once_with("blockedbyclient")
+    route.continue_.assert_not_called()
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+
+
+def test_popup_close_cannot_mask_a_private_address_refusal() -> None:
+    popup = Mock()
+    popup.close.side_effect = TargetClosedError()
+
+    def opening(page: _FakePage) -> None:
+        route = Mock()
+        route.request.frame.page = page
+        route.request.is_navigation_request.return_value = False
+        route.request.url = "http://10.0.0.7/image"
+        page._route(route)
+        page.emit_context("page", popup)
+
+    result, _ = _run(_page(while_read=opening))
+    popup.close.assert_called_once()
+    assert result.refusal is not None and result.refusal.code == PRIVATE_OR_INTERNAL_ADDRESS
+
+
+def test_websocket_route_does_not_connect() -> None:
+    page = _page()
+    result, _ = _run(page)
+    assert result.status == "ok"
+    socket = Mock()
+    page._socket(socket)
+    socket.connect_to_server.assert_not_called()
+
+
+def test_render_budget_reaches_the_browser_before_html_transfer() -> None:
+    page = _page(html="é" * 10)
+    page.evaluate = Mock(wraps=page.evaluate)  # type: ignore[method-assign]
+    result, _ = _run(page, input={"url": REQUESTED, "max_bytes": 19})
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert page.evaluate.call_args.args[1] == 19
+    assert result.refusal.detail["cap_bytes"] == 19
 
 
 def test_the_production_renderer_carries_a_guard() -> None:
@@ -726,3 +994,25 @@ def test_a_dom_fetch_declines_what_it_cannot_fetch(input_: dict[str, Any]) -> No
     result, _ = _run(_page(), input=input_)
     assert result.status == "refused"
     assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+
+
+def test_browser_launch_ignores_proxies_and_blocks_service_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_web.browser import PlaywrightRenderer
+
+    module = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright", module)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module.sync_api)
+    for key in ("HTTP_PROXY", "https_proxy", "All_Proxy"):
+        monkeypatch.setenv(key, "http://proxy.example")
+    launch = module.sync_api.sync_playwright.return_value.__enter__.return_value.chromium.launch
+    browser = launch.return_value
+    browser.new_context.return_value.new_page.return_value = _page()
+    PlaywrightRenderer(guard=_guard()).render(
+        REQUESTED, timeout_seconds=5, recorder=EgressRecorder()
+    )
+    assert "--proxy-server=direct://" in launch.call_args.kwargs["args"]
+    assert not any(key.lower().endswith("_proxy") for key in launch.call_args.kwargs["env"])
+    assert browser.new_context.call_args.kwargs["service_workers"] == "block"
+    browser.close.assert_called_once()

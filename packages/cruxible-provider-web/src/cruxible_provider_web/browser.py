@@ -15,37 +15,29 @@ is not on the public web, is not. Those decisions live in :func:`drive_page`,
 over the :class:`BrowserPage` protocol, so that the default lane can execute
 them against a double.
 
-**What the private-address guard covers here, and what it does not.** A browser
-opens its own sockets and resolves names itself, so the address-pinned HTTP
-client ``web.fetch`` uses cannot stand between it and the network.
-:func:`drive_page` applies the guard at the two points this adapter controls:
-the URL the run names is vetted before the browser navigates (a private,
-loopback, link-local or local-only target is refused and the browser is never
-sent there), and the address the browser reports for the main-frame response is
-judged before the assembled page is returned (a page served from a private
-address -- after a redirect, or a name re-pointed between the check and the
-browser's own lookup -- is refused rather than captured). That response is the
-one the captured DOM belongs to: a page whose main frame moved on to another
-document, before or while it was read, is declined (:func:`drive_page`). It
-does **not** stop
-the browser from sending requests to private addresses along the way: redirect
-hops before the final one, the subresources, fetches and WebSockets a page
-opens, and a navigation a script starts after the page loaded are sent by the
-browser unchecked. Containment of those comes only from the network the browser
-runs in.
+The context intercepts HTTP requests and blocks popups, WebSockets and
+service workers. Chromium exposes redirect hops separately through the DevTools
+protocol. We check the serving address of each network response before
+returning the DOM. The browser still resolves names itself, so network
+containment remains the deployment's responsibility.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import os
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+import httpx
 from cruxible_provider_runtime.egress import EgressRecorder
-from cruxible_provider_runtime.errors import decline
+from cruxible_provider_runtime.errors import Declined, decline
 
 from .addresses import AddressGuard, literal_address
+from .fetch import MAX_RESPONSE_BYTES
 from .http import USER_AGENT
 from .operations import ENGINE_UNAVAILABLE, PROVIDER_DECLINED
 
@@ -114,14 +106,17 @@ class BrowserPage(Protocol):
 
     def goto(self, url: str, *, wait_until: str, timeout: float) -> MainFrameResponse | None: ...
 
-    def content(self) -> str: ...
+    @property
+    def context(self) -> Any: ...
+
+    def evaluate(self, expression: str, arg: int) -> str | None: ...
 
 
 class PageRenderer(Protocol):
     name: str
 
     def render(
-        self, url: str, *, timeout_seconds: float, recorder: EgressRecorder
+        self, url: str, *, timeout_seconds: float, recorder: EgressRecorder, max_bytes: int
     ) -> RenderedPage: ...
 
 
@@ -131,14 +126,11 @@ CONTACT_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _WEBSOCKET_DEFAULT_PORTS = {"ws": 80, "wss": 443}
 
 PAGE_CONTACT_EVENTS = ("request", "response", "websocket")
-"""The Playwright ``Page`` events :func:`drive_page` records a contact from.
+"""The Playwright events :func:`drive_page` records a contact from.
 
-``request`` and ``response`` cover every HTTP exchange the page makes, its
-redirects included. A WebSocket is not one of them: Playwright reports it only
-through the page's separate ``websocket`` event, so without that hook a page
-streaming from ``wss://stream.third.example`` would assemble into a Capture whose
-receipt never names the host. The names are Playwright's own (``Page.on``);
-``tests/test_web_engine.py`` holds them against a real browser.
+``request`` and ``response`` are recorded across the context, including
+requests made before a popup has a page object. Playwright reports WebSocket
+contacts separately on the driven page's ``websocket`` event.
 """
 
 
@@ -170,6 +162,127 @@ def _record_contact(recorder: EgressRecorder, url: str) -> None:
     recorder.record(url)
 
 
+@contextmanager
+def _allow_cancelled_interception() -> Iterator[None]:
+    """A request may be gone by the time Chromium receives the routing decision."""
+
+    try:
+        yield
+    except Exception as exc:
+        # Playwright exposes stale CDP IDs as a generic Error. Its target-closed
+        # subclass is private, and the base installation has no Playwright.
+        if (
+            type(exc).__name__ != "TargetClosedError"
+            and "Invalid InterceptionId" not in str(exc)
+            and "Target page, context or browser has been closed" not in str(exc)
+        ):
+            raise
+
+
+def _install_routes(page: BrowserPage, guard: AddressGuard) -> Callable[[], None]:
+    """Abort refused requests and preserve the reason across Playwright callbacks."""
+
+    refusal: Declined | None = None
+
+    def allowed(url: str) -> bool:
+        nonlocal refusal
+        if refusal is not None:
+            return False
+        try:
+            guard.vet(url)
+            return True
+        except Declined as exc:
+            refusal = exc
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            refusal = decline(PROVIDER_DECLINED, "could not verify a browser request URL")
+        return False
+
+    def refuse_popup() -> None:
+        nonlocal refusal
+        if refusal is None:
+            refusal = decline(PROVIDER_DECLINED, "the page opened an unexpected popup window")
+
+    def close_popup(popup: Any) -> None:
+        if popup is not page:
+            refuse_popup()
+            with _allow_cancelled_interception():
+                popup.close()
+
+    def route_request(route: Any) -> None:
+        # A popup's first request (or a subresource fetch from an about:blank
+        # popup, or a worker request outside any frame) can precede the
+        # context's page event. Only the driven page has the CDP redirect
+        # interceptor.
+        try:
+            owner = route.request.frame.page
+        except Exception:
+            # Playwright raises when the new frame does not yet exist or when a
+            # request is not associated with a frame.
+            owner = None
+        if owner is not page:
+            refuse_popup()
+        permitted = allowed(route.request.url)
+        with _allow_cancelled_interception():
+            if permitted:
+                route.continue_()
+            else:
+                route.abort("blockedbyclient")
+
+    context = page.context
+    context.on("page", close_popup)
+    context.route("**/*", route_request)
+    if not hasattr(context, "route_web_socket"):
+        raise decline(
+            ENGINE_UNAVAILABLE,
+            "the browser must support WebSocket routing",
+            required_extra="browser",
+            engine="playwright",
+        )
+
+    def block_socket(socket: Any) -> None:
+        # Routed WebSockets stay local unless connected explicitly. Playwright's
+        # sync close() can deadlock inside this callback. Closing the browser
+        # after the refusal also closes the local endpoint.
+        nonlocal refusal
+        if refusal is None:
+            refusal = decline(PROVIDER_DECLINED, "the page requested a WebSocket connection")
+
+    context.route_web_socket("**/*", block_socket)
+
+    # Playwright invokes route() only for the first URL of a redirect chain.
+    # Chromium pauses each subsequent request before it is sent.
+    session = context.new_cdp_session(page)
+
+    def paused(event: dict[str, Any]) -> None:
+        params = {"requestId": event["requestId"]}
+        blocked = event.get("redirectedRequestId") and not allowed(event["request"]["url"])
+        with _allow_cancelled_interception():
+            if blocked:
+                session.send("Fetch.failRequest", {**params, "errorReason": "BlockedByClient"})
+            else:
+                session.send("Fetch.continueRequest", params)
+
+    session.on("Fetch.requestPaused", paused)
+    session.send("Fetch.enable")
+
+    def check() -> None:
+        if refusal is not None:
+            raise refusal
+
+    return check
+
+
+# Serialize and measure the same snapshot in the browser. A separate check
+# followed by page.content() would let a changing document evade the cap.
+_BOUNDED_DOM = """limit => {
+    const doctype = document.doctype
+        ? new XMLSerializer().serializeToString(document.doctype) : "";
+    const html = doctype + (document.documentElement?.outerHTML ?? "");
+    if (html.length > limit || new TextEncoder().encode(html).length > limit) return null;
+    return html;
+}"""
+
+
 def drive_page(
     page: BrowserPage,
     url: str,
@@ -178,23 +291,12 @@ def drive_page(
     recorder: EgressRecorder,
     engine: str,
     guard: AddressGuard,
+    max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> RenderedPage:
     """Assemble the page at ``url`` in ``page``, recording every origin it contacts.
 
-    Every hook in :data:`PAGE_CONTACT_EVENTS` is attached before the navigation
-    and each is load-bearing. A browser contacts hosts the adapter never named --
-    the CDN the markup pulls a script from, the API that script queries, the
-    redirects those answer with, the WebSocket a page streams over -- and none of
-    that passes through an instrumented HTTP client, so without these hooks none
-    of it reaches the run's recorder and the receipt understates the run to
-    exactly the degree the page was interesting. The main frame is a contact like
-    any other. Each event hands its handler an object with the contacted ``url``
-    (a Playwright ``Request``, ``Response`` or ``WebSocket``).
-
-    ``guard`` is applied twice (see the module docstring for what that does and
-    does not cover): ``url`` is vetted before anything is attached or navigated,
-    and the main-frame response's server address is judged before the page's
-    content is read.
+    Check requests before sending and serving addresses before capture.
+    Browser calls can dispatch further events, including during serialization.
 
     **The response and the DOM describe one document.** ``goto`` returns the
     response of the navigation it started, but the page can move on to another
@@ -213,20 +315,38 @@ def drive_page(
     """
 
     guard.vet(url)
+    check_routes = _install_routes(page, guard)
+    pending: deque[MainFrameResponse] = deque()
+    documents: list[Any] = []
 
     def contacted(event: Any) -> None:
         _record_contact(recorder, event.url)
-
-    documents: list[Any] = []
 
     def document_response(response: Any) -> None:
         if _is_main_frame_document(response):
             documents.append(response)
 
+    def check_responses() -> None:
+        # Drain synchronously, outside event callbacks. server_addr() itself
+        # can dispatch more responses while it waits for Chromium.
+        check_routes()
+        while pending:
+            item = pending.popleft()
+            if urlsplit(item.url).scheme in {"http", "https"}:
+                _judge_served(guard, item, url=url, engine=engine)
+        check_routes()
+
     for name in PAGE_CONTACT_EVENTS:
-        page.on(name, contacted)
+        emitter = page if name == "websocket" else page.context
+        emitter.on(name, contacted)
+    page.context.on("response", lambda item: pending.append(item))
     page.on("response", document_response)
-    response = page.goto(url, wait_until="networkidle", timeout=timeout_seconds * 1000)
+    try:
+        response = page.goto(url, wait_until="networkidle", timeout=timeout_seconds * 1000)
+    except Exception:
+        check_responses()
+        raise
+    check_routes()
     if response is None:
         # A navigation the browser answered without a response (a same-document
         # move, an about: page) assembled no fetched page; nothing to capture.
@@ -250,6 +370,7 @@ def drive_page(
             and (len(documents), page.url) == baseline
         )
 
+    check_responses()
     if not paired():
         raise decline(
             PROVIDER_DECLINED,
@@ -258,16 +379,10 @@ def drive_page(
             url=url,
             engine=engine,
         )
-    _judge_served(guard, response, url=url, engine=engine)
-    if not paired():
-        raise decline(
-            PROVIDER_DECLINED,
-            "the page moved on to another document after the navigation it was opened "
-            "for, so the page and the response it was served under cannot be paired",
-            url=url,
-            engine=engine,
-        )
-    html = page.content()
+    headers = response.all_headers()
+    check_responses()
+    html = page.evaluate(_BOUNDED_DOM, max_bytes)
+    check_responses()
     if not paired():
         raise decline(
             PROVIDER_DECLINED,
@@ -275,12 +390,19 @@ def drive_page(
             url=url,
             engine=engine,
         )
+    if html is None:
+        raise decline(
+            PROVIDER_DECLINED,
+            "the assembled document exceeds max_bytes",
+            url=url,
+            cap_bytes=max_bytes,
+        )
     return RenderedPage(
         engine=engine,
         html=html,
         final_url=response.url,
         status_code=response.status,
-        headers={key.lower(): value for key, value in response.all_headers().items()},
+        headers={key.lower(): value for key, value in headers.items()},
     )
 
 
@@ -317,19 +439,42 @@ def _same_origin(current: str, served: str) -> bool:
     return here is not None and here == origin(served)
 
 
+def _is_hsts_upgrade(response: MainFrameResponse) -> bool:
+    """Chromium synthesizes a 307 for HSTS without opening an HTTP socket."""
+
+    if response.status != 307:
+        return False
+    headers = {key.lower(): value for key, value in response.all_headers().items()}
+    if headers.get("non-authoritative-reason", "").lower() != "hsts":
+        return False
+    try:
+        source = httpx.URL(response.url)
+        target = httpx.URL(headers.get("location", ""))
+        return (
+            source.scheme == "http"
+            and bool(source.host)
+            and not source.userinfo
+            and target == source.copy_with(scheme="https")
+        )
+    except httpx.InvalidURL:
+        return False
+
+
 def _judge_served(
     guard: AddressGuard, response: MainFrameResponse, *, url: str, engine: str
 ) -> None:
-    """Refuse a main-frame response the browser got from a non-public address.
+    """Refuse a response the browser got from a non-public address.
 
     The address is the one the browser reports it connected to, so a redirect
     onto a private host, or a name that resolved publicly when :meth:`vet` asked
     and privately when the browser did, is judged on where the bytes actually
-    came from. A response whose address the browser does not report, or reports
-    unreadably, is declined rather than trusted.
+    came from. Only a synthetic HSTS upgrade needs no peer. The resulting
+    HTTPS response is checked separately.
     """
 
     served = response.server_addr()
+    if served is None and _is_hsts_upgrade(response):
+        return
     reported = served.get("ipAddress") if served else None
     address = literal_address(reported) if isinstance(reported, str) else None
     host = urlsplit(response.url).hostname
@@ -362,7 +507,14 @@ class PlaywrightRenderer:
         # lets the engine lane serve its page from a loopback server.
         self._guard = guard or AddressGuard()
 
-    def render(self, url: str, *, timeout_seconds: float, recorder: EgressRecorder) -> RenderedPage:
+    def render(
+        self,
+        url: str,
+        *,
+        timeout_seconds: float,
+        recorder: EgressRecorder,
+        max_bytes: int = MAX_RESPONSE_BYTES,
+    ) -> RenderedPage:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -375,18 +527,26 @@ class PlaywrightRenderer:
             ) from exc
 
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = playwright.chromium.launch(
+                headless=True,
+                args=["--proxy-server=direct://"],
+                env={k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")},
+            )
             try:
                 # Everything that decides what the run records happens in
                 # drive_page, which the default lane executes over a double. This
                 # method's whole job is to hand it a real page.
+                context = browser.new_context(
+                    user_agent=USER_AGENT, service_workers="block", accept_downloads=False
+                )
                 return drive_page(
-                    browser.new_page(user_agent=USER_AGENT),
+                    context.new_page(),
                     url,
                     timeout_seconds=timeout_seconds,
                     recorder=recorder,
                     engine=self.name,
                     guard=self._guard,
+                    max_bytes=max_bytes,
                 )
             finally:
                 browser.close()

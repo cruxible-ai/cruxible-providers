@@ -208,6 +208,7 @@ def _clear_of_the_secret_descriptor(fd: int) -> int:
 
 def _bundle_file(directory: Path, payload: bytes = BUNDLE_BYTES) -> Path:
     path = directory / "secret-bundle.json"
+    path.touch(mode=0o600, exist_ok=False)
     path.write_bytes(payload)
     return path
 
@@ -447,8 +448,8 @@ def test_a_writer_appending_after_the_check_cannot_reach_the_child(
 
     ``fstat`` measures the file at one instant. A writer still holding a
     descriptor on the inode — the unlink takes the name, not their handle —
-    decides where EOF is afterwards, and the child's reader has no cap of its
-    own. Probed at 263 168 bytes against a 65 536-byte cap before this closed.
+    decides where EOF is afterwards. The shim must deliver a fixed snapshot
+    independently of the cap in the child reader.
     """
 
     _pretend_filesystem(monkeypatch, TMPFS_MAGIC)
@@ -493,6 +494,7 @@ def test_the_delivered_copy_is_sealed_against_rewriting(
     seals = harness.only.secret_seals
     assert seals is not None
     assert seals & fcntl.F_SEAL_WRITE
+    assert seals & fcntl.F_SEAL_SEAL
 
 
 @pytest.fixture()
@@ -902,6 +904,7 @@ def test_a_real_tmpfs_path_is_accepted_unpatched(harness: _Harness) -> None:
 
     assert MEMORY_BACKED_DIR is not None
     path = MEMORY_BACKED_DIR / f"cruxible-shim-{os.getpid()}.json"
+    path.touch(mode=0o600, exist_ok=False)
     path.write_bytes(BUNDLE_BYTES)
     try:
         container_entry.main(["--secret-path", str(path), *COMMAND])
@@ -1260,6 +1263,7 @@ def test_stdin_reaches_the_command_untouched() -> None:
 def test_the_real_shim_unlinks_a_tmpfs_bundle_before_the_command_runs() -> None:
     assert MEMORY_BACKED_DIR is not None
     path = MEMORY_BACKED_DIR / f"cruxible-shim-e2e-{os.getpid()}.json"
+    path.touch(mode=0o600, exist_ok=False)
     path.write_bytes(BUNDLE_BYTES)
     try:
         completed = _run_shim(["--secret-path", str(path)], _reporter(str(path)))
@@ -1388,3 +1392,61 @@ def test_the_child_harness_reads_the_bundle_the_shim_installed(tmp_path: Path) -
     }
     for value in BUNDLE.values():
         assert value not in completed.stdout.decode("utf-8", "replace")
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o602, 0o601])
+def test_permissive_bundle_is_refused_before_unlink(
+    harness: _Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: int,
+) -> None:
+    _pretend_filesystem(monkeypatch, TMPFS_MAGIC)
+    path = _bundle_file(tmp_path)
+    path.chmod(mode)
+    status = container_entry.main(["--secret-path", str(path), *COMMAND])
+    assert status == SHIM_REFUSED_EXIT_STATUS
+    assert capsys.readouterr().err == "shim_refused: secret_path_not_exclusive\n"
+    assert path.exists()
+
+
+def test_memfd_seal_set_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    applied = []
+    for flag, value in {
+        "F_ADD_SEALS": 42,
+        "F_SEAL_WRITE": 1,
+        "F_SEAL_SHRINK": 2,
+        "F_SEAL_GROW": 4,
+        "F_SEAL_SEAL": 8,
+    }.items():
+        monkeypatch.setattr(fcntl, flag, value, raising=False)
+    monkeypatch.setattr(fcntl, "fcntl", lambda *args: applied.append(args))
+    container_entry._seal(7)
+    assert applied == [(7, 42, 15)]
+
+
+def test_a_different_owner_can_deliver_by_group(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _pretend_filesystem(monkeypatch, TMPFS_MAGIC)
+    path = _bundle_file(tmp_path)
+    path.chmod(0o640)
+    other = path.stat().st_uid + 1
+    monkeypatch.setattr(os, "geteuid", lambda: other)
+    os.close(container_entry._open_secret_path(str(path)))
+    assert not path.exists()
+
+
+def test_group_writable_secret_from_another_owner_is_refused_before_unlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _pretend_filesystem(monkeypatch, TMPFS_MAGIC)
+    path = _bundle_file(tmp_path)
+    path.chmod(0o660)
+    other = path.stat().st_uid + 1
+    monkeypatch.setattr(os, "geteuid", lambda: other)
+    with pytest.raises(container_entry.ShimRefusalError) as caught:
+        os.close(container_entry._open_secret_path(str(path)))
+    assert caught.value.code is ShimRefusal.SECRET_PATH_NOT_EXCLUSIVE
+    assert path.exists()

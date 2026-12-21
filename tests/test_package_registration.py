@@ -133,6 +133,17 @@ def test_inspection_does_not_import_provider_code(
     assert load_registration(descriptor.parent).manifest
 
 
+def test_registration_json_nesting_limit_is_a_validation_error(
+    package_copy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def too_deep(raw: bytes) -> object:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(ValueError, match="is not a JSON object"):
+        load_registration(package_copy)
+
+
 def _document(root: Path) -> dict[str, Any]:
     document: dict[str, Any] = json.loads((root / "registration.json").read_text())
     return document
@@ -522,6 +533,24 @@ def test_every_registration_is_valid_under_cores_model(tmp_path: Path) -> None:
             assert pinned["digest"] == operation_signature_digest(
                 in_digest=pinned["in"], out_digest=pinned["out"], effect=operation.effect
             )
+
+
+@pytest.mark.core_parity
+def test_core_and_runtime_reject_dotted_credential_slot_names(web_copy: Path) -> None:
+    """A legacy delivery ref cannot be used as a Line secret slot."""
+    document = _document(web_copy)
+    search = next(op for op in document["operations"] if op["name"] == "search.web")
+    search["secrets"][0]["name"] = "search.web.instance_credential"
+    _rewrite(web_copy, document)
+    with pytest.raises(ValueError, match="secret slot name"):
+        load_registration(web_copy)
+    result = subprocess.run(
+        [_core_python(), "-c", _CORE_PARITY],
+        input=canonical_json([str(web_copy)]),
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert b"search.web.instance_credential" in result.stderr
 
 
 @pytest.mark.core_parity

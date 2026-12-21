@@ -43,13 +43,14 @@ from cruxible_provider_runtime.egress import (
 from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
+from .addresses import require_http_url
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
-from .http import ClientFactory, default_client_factory
+from .http import ClientFactory, ResponseTooLarge, default_client_factory, valid_credential_value
 from .operations import PROVIDER_DECLINED, SEARCH_OPERATION, UNDECLARED_INSTANCE
 
 __all__ = ["CREDENTIAL_REF", "TIME_RANGES", "SearxngSearch"]
 
-CREDENTIAL_REF = "search.web.instance_credential"
+CREDENTIAL_REF = "instance_credential"
 """The ref under which an instance credential is delivered, when there is one."""
 
 RESPONSE_CAP_BYTES = 4 * 1024 * 1024
@@ -85,8 +86,14 @@ class SearxngSearch:
             parameters["time_range"] = time_range
 
         headers = {}
-        credential = context.secrets.get(CREDENTIAL_REF)
+        credential = context.secrets.get(
+            CREDENTIAL_REF, context.secrets.get("search.web.instance_credential")
+        )
         if credential is not None:
+            if not valid_credential_value(credential):
+                return ProviderResult.refused(
+                    PROVIDER_DECLINED, "credential must be a printable ASCII header value"
+                )
             headers["authorization"] = credential
 
         request_url = f"{instance}/search?{urlencode(parameters)}"
@@ -95,8 +102,18 @@ class SearxngSearch:
             url=request_url,
             timeout_seconds=max(1.0, context.budgets.wall_clock_seconds * 0.8),
         )
-        with client:
-            response = client.get(request_url, headers=headers, cap_bytes=RESPONSE_CAP_BYTES)
+        try:
+            with client:
+                response = client.get(
+                    request_url,
+                    headers=headers,
+                    cap_bytes=RESPONSE_CAP_BYTES,
+                    same_origin_only=True,
+                )
+        except Declined as exc:
+            return ProviderResult(status="refused", refusal=exc.refusal)
+        except ResponseTooLarge:
+            return ProviderResult.refused(PROVIDER_DECLINED, "the instance response is too large")
 
         if not 200 <= response.status_code < 300:
             return ProviderResult.failed(
@@ -107,7 +124,7 @@ class SearxngSearch:
             )
         try:
             document = json.loads(response.body)
-        except ValueError:
+        except (ValueError, RecursionError):
             # The overwhelmingly common cause, and worth naming: a SearXNG
             # instance with the json format disabled answers 200 with HTML.
             return ProviderResult.failed(
@@ -153,7 +170,7 @@ class SearxngSearch:
                 PROVIDER_DECLINED,
                 "search.web needs an instance_url coordinate naming the configured instance",
             )
-        origin = normalize_endpoint(instance)
+        origin = normalize_endpoint(require_http_url(instance))
         declared, dynamic = partition_declared(context.declared_endpoints)
         if origin not in declared and DYNAMIC_TARGET_FROM_CONFIGURATION not in dynamic:
             raise decline(

@@ -22,7 +22,7 @@ from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
 from .documents import PROVIDER_DECLINED, ResolvedSource, page_count_class, resolve_source
-from .engines import OcrEngine, OcrPage, OcrResult, PaddleOcrEngine
+from .engines import OcrEngine, OcrPage, OcrResult, PaddleOcrEngine, ocr_language
 
 __all__ = ["OPERATION", "PaddleOcrExtract"]
 
@@ -77,7 +77,7 @@ class PaddleOcrExtract:
         try:
             source = resolve_source(context.input, operation=OPERATION)
             declared_pages = _declared_pages(context)
-            language = _language(context)
+            language = ocr_language(context.input.get("language", "en"))
             engine = self._engine or _engine_for(source)
             result = engine.read(source.data, filename=source.filename, language=language)
         except Declined as exc:
@@ -145,13 +145,6 @@ def _declared_pages(context: ProviderRunContext) -> int:
     if not isinstance(pages, int) or isinstance(pages, bool) or pages <= 0:
         raise decline(PROVIDER_DECLINED, "page_count must be a positive integer")
     return pages
-
-
-def _language(context: ProviderRunContext) -> str:
-    language = context.input.get("language", "en")
-    if not isinstance(language, str) or not language:
-        raise decline(PROVIDER_DECLINED, "language must be a string")
-    return language
 
 
 def _engine_for(source: ResolvedSource) -> OcrEngine:

@@ -46,8 +46,10 @@ class _CapturingClient:
     def __exit__(self, *exc_info: object) -> None:
         return None
 
-    def get(self, url: str, *, headers: Any = None, cap_bytes: int) -> HttpResponse:
-        del cap_bytes
+    def get(
+        self, url: str, *, headers: Any = None, cap_bytes: int, same_origin_only: bool = False
+    ) -> HttpResponse:
+        del cap_bytes, same_origin_only
         self.urls.append(url)
         self.headers.append(dict(headers or {}))
         return HttpResponse(
@@ -268,3 +270,202 @@ def test_the_browser_sends_the_same_user_agent() -> None:
 
     assert browser.USER_AGENT is http.USER_AGENT
     assert "cruxible-provider-web/0.5 " not in Path(browser.__file__).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("operation", ["web.fetch", "web.fetch.pages"])
+@pytest.mark.parametrize("ref", [None, "credential", "legacy.token", "absent"])
+def test_fetch_slot_and_explicit_ref_selection(operation: str, ref: str | None) -> None:
+    from cruxible_provider_web.pages import WebFetchPages
+
+    client = _CapturingClient("{}", "application/json")
+    adapter = WebFetch if operation == "web.fetch" else WebFetchPages
+    payload: dict[str, Any] = {"url": "https://example.test/data"}
+    if operation == "web.fetch.pages":
+        payload.update(page_param="id", query=[{"name": "id", "values": ["one"]}])
+    if ref is not None:
+        payload["credential_ref"] = ref
+    result = adapter(client_factory=lambda recorder, **kwargs: client)(
+        _context(
+            operation, input=payload, secrets={"credential": CREDENTIAL, "legacy.token": "old"}
+        )
+    )
+    if ref == "absent":
+        assert result.refusal is not None and result.refusal.code == CREDENTIAL_UNAVAILABLE
+        assert not client.urls
+    else:
+        assert result.status == "ok"
+        expected = "old" if ref == "legacy.token" else CREDENTIAL
+        assert client.headers == [{"authorization": expected}]
+
+
+@pytest.mark.parametrize("new_slot", [True, False])
+def test_search_prefers_the_canonical_slot_and_accepts_legacy_delivery(new_slot: bool) -> None:
+    client = _CapturingClient(INSTANCE_ANSWER, "application/json")
+    secrets = {"search.web.instance_credential": "legacy"}
+    if new_slot:
+        secrets["instance_credential"] = CREDENTIAL
+    result = SearxngSearch(client_factory=lambda recorder, **kwargs: client)(
+        _context(
+            "search.web",
+            input={"query": "tide gauge"},
+            coordinates={"instance_url": "https://instance.example"},
+            secrets=secrets,
+        )
+    )
+    assert result.status == "ok"
+    assert client.headers == [{"authorization": CREDENTIAL if new_slot else "legacy"}]
+
+
+@pytest.mark.parametrize("character", ["\x00", "\n", "\r", "\t", "\x1f", "\x7f", "é"])
+@pytest.mark.parametrize("operation", ["web.fetch", "search.web"])
+def test_invalid_header_values_are_declined_before_the_client(
+    character: str, operation: str
+) -> None:
+    def unused(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("an invalid value reached the HTTP client")
+
+    material = f"test-marker{character}suffix"
+    if operation == "web.fetch":
+        result = WebFetch(client_factory=unused)(
+            _context(
+                operation, input={"url": "https://example.test/"}, secrets={"credential": material}
+            )
+        )
+    else:
+        result = SearxngSearch(client_factory=unused)(
+            _context(
+                operation,
+                input={"query": "test"},
+                coordinates={"instance_url": "https://instance.example"},
+                secrets={CREDENTIAL_REF: material},
+            )
+        )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "test-marker" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HOST",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Keep-Alive",
+        "Upgrade",
+        "TE",
+        "Trailer",
+        "Proxy-Connection",
+        "Proxy-Authenticate",
+        "Proxy-Authorization",
+        "Accept-Encoding",
+    ],
+)
+def test_transport_headers_cannot_carry_a_credential(name: str) -> None:
+    client = _CapturingClient("{}", "application/json")
+    result = WebFetch(client_factory=lambda *args, **kwargs: client)(
+        _context(
+            "web.fetch",
+            input={"url": "https://example.test/resource", "credential_header": name},
+            secrets={"credential": CREDENTIAL},
+        )
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert not client.urls
+
+
+@pytest.mark.parametrize(
+    "operation", ["web.fetch", "web.fetch.pages", "web.render.dom", "search.web"]
+)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://marker@example.test",
+        "http://:marker@example.test",
+        "http://[marker",
+        "https://example.test:marker",
+    ],
+)
+def test_invalid_and_userinfo_urls_are_never_echoed_or_contacted(operation: str, url: str) -> None:
+    from cruxible_provider_web.dom import WebRenderDom
+    from cruxible_provider_web.pages import WebFetchPages
+
+    recorder = EgressRecorder()
+    adapter = {
+        "web.fetch": WebFetch,
+        "web.fetch.pages": WebFetchPages,
+        "web.render.dom": WebRenderDom,
+        "search.web": SearxngSearch,
+    }[operation]()
+    result = adapter(
+        _context(
+            operation,
+            input={"query": "test"}
+            if operation == "search.web"
+            else {"url": url, "page_param": "id"},
+            coordinates={"instance_url": url},
+            egress=recorder,
+        )
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "marker" not in repr(result)
+    assert recorder.observed() == []
+
+
+@pytest.mark.parametrize(
+    ("destination", "status"),
+    [
+        ("https://other.example/search", "refused"),
+        ("http://instance.example/search", "refused"),
+        ("https://instance.example:8443/search", "refused"),
+        ("/alternate", "ok"),
+    ],
+)
+def test_search_stays_at_the_configured_origin_without_credentials(
+    destination: str, status: str
+) -> None:
+    import httpx
+
+    seen: list[httpx.URL] = []
+
+    def send(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"location": destination})
+        return httpx.Response(200, json={"results": []})
+
+    def factory(recorder: EgressRecorder, *, url: str, timeout_seconds: float) -> RecordingClient:
+        return RecordingClient(
+            recorder, timeout_seconds=timeout_seconds, transport=httpx.MockTransport(send)
+        )
+
+    result = SearxngSearch(client_factory=factory)(
+        _context(
+            "search.web",
+            input={"query": "test"},
+            coordinates={"instance_url": "https://instance.example"},
+        )
+    )
+    assert result.status == status
+    if status == "refused":
+        assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+        assert len(seen) == 1
+    else:
+        assert len(seen) == 2
+
+
+def test_search_refuses_a_response_over_its_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cruxible_provider_web import search
+
+    monkeypatch.setattr(search, "RESPONSE_CAP_BYTES", 4)
+    result = SearxngSearch()(
+        _context(
+            "search.web",
+            input={"query": "tide gauge"},
+            coordinates={"instance_url": "https://fixture.invalid"},
+            declared_endpoints=("https://fixture.invalid",),
+        )
+    )
+    assert result.refusal is not None and result.refusal.code == PROVIDER_DECLINED
+    assert "too large" in result.refusal.message
+    assert result.refusal.detail == {}

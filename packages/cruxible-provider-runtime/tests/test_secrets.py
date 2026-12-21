@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -23,6 +25,24 @@ DUMMY = {"provider.api_key": "dummy-credential-9f3c1a"}
 def test_channel_round_trip() -> None:
     with open_secret_channel(DUMMY) as fd:
         assert read_secrets(os.dup(fd)) == DUMMY
+
+
+def test_only_explicitly_passed_secret_channel_reaches_child() -> None:
+    with open_secret_channel(DUMMY) as fd:
+        assert not os.get_inheritable(fd)
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json, os, sys; assert json.load(os.fdopen(int(sys.argv[1])))",
+                str(fd),
+            ],
+            pass_fds=(fd,),
+            capture_output=True,
+            timeout=10,
+        )
+        assert child.returncode == 0, child.stderr
+        assert not os.get_inheritable(fd)
 
 
 def test_empty_channel_yields_no_secrets() -> None:
@@ -189,3 +209,59 @@ def test_a_clean_payload_is_still_clean() -> None:
     secrets = {"provider.api_key": "dummy-credential-9f3c1a"}
     redactor = Redactor(secrets)
     assert redactor.leaks({"a": "nothing", "b": [1, 2.5, None, True], "c": b"bytes"}) == []
+
+
+def test_diagnostic_and_transport_spellings_are_scrubbed_and_attributed() -> None:
+    import base64
+    from urllib.parse import quote, quote_plus
+
+    secret = "dummy +/\\'\né-key"
+    bundle = {"key": secret}
+    redactor = Redactor(bundle)
+    for variant in (
+        repr(secret),
+        repr(secret.encode()),
+        secret[::-1],
+        base64.b64encode(secret.encode()).decode(),
+        base64.urlsafe_b64encode(secret.encode()).decode().rstrip("="),
+        quote(secret),
+        quote(secret, safe=""),
+        quote_plus(secret),
+    ):
+        message = {variant: [f"received {variant}", variant.encode()]}
+        assert redactor.leaks(message) == [secret]
+        with pytest.raises(RefusalError) as exc:
+            assert_no_secret_leak(message, bundle, where="diagnostic")
+        assert exc.value.refusal.detail["refs"] == ["key"]
+        cleaned = redactor.scrub(message)
+        assert redactor.leaks(cleaned) == []
+        assert REDACTION_PLACEHOLDER in repr(cleaned)
+
+
+def test_short_credentials_are_matched_literally_only() -> None:
+    redactor = Redactor({"short": "ab", "empty": ""})
+    assert redactor.text("ab ba YWI=") == f"{REDACTION_PLACEHOLDER} ba YWI="
+    assert redactor.leaks("ba YWI=") == []
+
+
+def test_secret_reader_enforces_its_own_limit_and_closes_the_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cruxible_provider_runtime import secrets
+
+    payload = b'{"key":"test-value"}'
+    monkeypatch.setattr(secrets, "MAX_SECRET_BUNDLE_BYTES", len(payload) - 1)
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, payload)
+        # The first excess byte is enough. Nonblocking mode also keeps
+        # this regression bounded if a future reader waits for EOF.
+        os.set_blocking(read_fd, False)
+        with pytest.raises(RefusalError) as exc:
+            read_secrets(read_fd)
+        assert exc.value.code is RefusalCode.UNRESOLVED_SECRET_REF
+        assert "test-value" not in str(exc.value)
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        os.close(write_fd)

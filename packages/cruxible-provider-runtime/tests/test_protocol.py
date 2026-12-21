@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
 
@@ -36,6 +37,19 @@ def _context(**overrides: object) -> dict[str, object]:
     }
     document.update(overrides)
     return document
+
+
+@pytest.mark.parametrize("parse", [parse_run_context, parse_result_envelope])
+def test_json_nesting_limit_is_a_protocol_refusal(
+    parse: Callable[[bytes], object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def too_deep(raw: str) -> object:
+        raise RecursionError
+
+    monkeypatch.setattr(json, "loads", too_deep)
+    with pytest.raises(RefusalError) as caught:
+        parse(b"{}")
+    assert caught.value.code is RefusalCode.PROVIDER_PROTOCOL_VIOLATION
 
 
 def test_round_trip() -> None:

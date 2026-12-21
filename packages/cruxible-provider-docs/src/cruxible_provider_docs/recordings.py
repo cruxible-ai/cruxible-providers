@@ -44,6 +44,8 @@ __all__ = [
     "load_recordings",
 ]
 
+MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
+
 PACKAGE_ROOT = Path(__file__).resolve().parent
 RECORDINGS_DIR = PACKAGE_ROOT / "recordings"
 DOCUMENTS_DIR = PACKAGE_ROOT / "documents"
@@ -122,4 +124,10 @@ def load_document(recording_id: str) -> tuple[Recording, bytes]:
 def inline_document(content_base64: str) -> bytes:
     """Decode a caller-supplied document, failing loudly on bad base64."""
 
-    return base64.b64decode(content_base64, validate=True)
+    # A final quartet may represent one, two or three bytes.
+    if len(content_base64) > 4 * ((MAX_DOCUMENT_BYTES + 2) // 3):
+        raise ValueError("inline document is too large")
+    data = base64.b64decode(content_base64, validate=True)
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise ValueError("inline document is too large")
+    return data

@@ -448,7 +448,7 @@ def parse_run_context(raw: bytes) -> RunContext:
 
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise refuse(
             RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
             "run context is not valid UTF-8 JSON",
@@ -476,7 +476,7 @@ def parse_result_envelope(raw: bytes) -> ResultEnvelope:
 
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise refuse(
             RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
             "provider did not return valid UTF-8 JSON",

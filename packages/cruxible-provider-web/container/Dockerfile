@@ -1,4 +1,4 @@
-# Container backend image for the reference no-op provider.
+# Web provider image. Use packages/ as the build context (see provenance.md).
 #
 # The build is NOT claimed bit-reproducible. What is authoritative is the image
 # digest; what makes it trustworthy is the provenance recorded below, which the
@@ -25,11 +25,7 @@ ARG PROVIDER_ARTIFACT_DIGEST
 ARG MATERIALIZATION_DIGEST
 ARG BUILDER_IDENTITY
 
-# The browser extra is NOT installed in this image by default. A deployment that
-# serves web.render.dom builds with `--build-arg PROVIDER_EXTRAS=browser`,
-# which also pulls the browser binaries in the build stage; the resulting image
-# is a different image with a different digest, which is correct -- an image with
-# a browser in it is not the image without one.
+# Only web.render.dom needs the browser extra and its headless shell.
 ARG PROVIDER_EXTRAS=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -42,9 +38,15 @@ WORKDIR /opt/provider
 # Materialize from the committed lock and nothing else. --locked makes the lock
 # authority: a resolver free to move is a resolver free to break a pin.
 COPY --from=uv /uv /usr/local/bin/uv
-COPY pyproject.toml uv.lock ./
-COPY src ./src
-RUN uv sync --locked --no-dev ${PROVIDER_EXTRAS:+--extra ${PROVIDER_EXTRAS}}
+# The web lock names the runtime by relative path. Install both as wheels so
+# the final image needs only the environment and no source checkout.
+COPY cruxible-provider-runtime/pyproject.toml cruxible-provider-runtime/README.md \
+     cruxible-provider-runtime/LICENSE cruxible-provider-runtime/NOTICE /opt/cruxible-provider-runtime/
+COPY cruxible-provider-runtime/src /opt/cruxible-provider-runtime/src
+COPY cruxible-provider-web/pyproject.toml cruxible-provider-web/uv.lock \
+     cruxible-provider-web/README.md cruxible-provider-web/LICENSE cruxible-provider-web/NOTICE ./
+COPY cruxible-provider-web/src ./src
+RUN uv sync --locked --no-dev --no-editable ${PROVIDER_EXTRAS:+--extra ${PROVIDER_EXTRAS}}
 
 FROM python:3.12-slim@${BASE_IMAGE_DIGEST}
 
@@ -63,8 +65,18 @@ LABEL ai.cruxible.provider.artifact_digest="${PROVIDER_ARTIFACT_DIGEST}" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.title="cruxible-provider-web"
 
-COPY --from=build /opt/provider /opt/provider
-ENV PATH="/opt/provider/.venv/bin:${PATH}"
+COPY --from=build /opt/provider/.venv /opt/provider/.venv
+ENV PATH="/opt/provider/.venv/bin:${PATH}" \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/provider/browsers
+
+# Install system libraries in the stage that runs Chromium. The non-root
+# provider can read the shared installation without downloading at runtime.
+ARG PROVIDER_EXTRAS=""
+RUN if [ "$PROVIDER_EXTRAS" = "browser" ]; then \
+      python -m playwright install --with-deps --only-shell chromium && \
+      chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # Run as an unprivileged user. The container backend is the only place a
 # third-party provider is actually contained, so the containment has to be real.

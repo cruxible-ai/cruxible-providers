@@ -191,8 +191,14 @@ commit: one page returns exactly what `web.fetch` would, and
 several are one `AllPagesFailed` error listing each.
 
 The operation's effect is `external_read`: it reads the world and mutates nothing.
-This still contacts external systems and records egress. `credential_header`
-selects a header for an admitted `credential_ref`.
+This still contacts external systems and records egress. The two fetch
+operations accept the optional Line secret slot `credential`. When bound,
+its value goes to the requested URL on the `Authorization` header by default.
+`credential_header` selects another header. An explicit `credential_ref`
+selects only the named value, including a legacy ref, and refuses if missing.
+Bind this slot only for requests whose target the credential may reach.
+`search.web` accepts the optional `instance_credential` slot for its configured
+instance and still recognizes the older `search.web.instance_credential` ref.
 
 No adapter mints a Capture. Each returns Capture wire in a result field plus trace; the executor
 carries both to the CaptureKind, which governs them. A provider that graded its
@@ -217,14 +223,15 @@ origin comes from retained invocation configuration; it is recorded like other
 dynamic egress. This is not a network allowlist or a hosted containment policy.
 The adapter continues to enforce an explicit static allowlist when one is supplied.
 
-`web.render.dom` does not go through that client: a browser opens its own
-sockets and pulls whatever the markup names. It gets its own hooks, on the page's
-`request`, `response` and `websocket` events, so the main frame, the CDN its
-script comes from, the API that script queries and any `ws`/`wss` stream the page
-opens land in the same recorder (a WebSocket endpoint as `wss://host[:port]`,
-normalised like an HTTP origin). It declares
-`dynamic:target-from-run-input`: the run names the page, and the page names its
-subresources. `web.render` declares no endpoints: a derive contacts nothing.
+`web.render.dom` records HTTP requests and responses across the browser context
+and WebSocket events on the driven page. Browser routes vet HTTP requests,
+including scripts and frames. Chromium's DevTools protocol pauses redirect
+hops separately on the driven page. The adapter rejects popup navigations,
+closes unexpected pages and blocks service workers and WebSockets. It ignores
+ambient proxies. A Playwright build without WebSocket routing declines with
+`engine_unavailable`. The browser checks the assembled DOM against `max_bytes`
+before sending it back. The operation declares `dynamic:target-from-run-input`.
+`web.render` declares no endpoints and contacts nothing.
 
 ## Credentials and redirects
 
@@ -248,6 +255,9 @@ per run by an `instance_url` coordinate; a run without one declines. The shipped
 manifest declares `dynamic:target-from-configuration`, so any configured
 instance is admitted and its egress recorded. A manifest that lists concrete
 origins instead refuses an instance outside them (`undeclared_instance`).
+Search redirects must stay on the configured origin, even without credentials.
+The HTTP clients ignore ambient proxy and TLS trust settings and discard
+cookies between requests.
 
 ## Private addresses
 
@@ -296,7 +306,7 @@ What each operation checks:
 |---|---|---|
 | `web.fetch` | The URL, and every redirect hop before it is followed. | Yes. The connection opens only to an address that was checked, while `Host`, TLS SNI and certificate verification keep the name, so a name re-pointed after the check (DNS rebinding) is never consulted for that hop. The client also ignores `HTTP_PROXY` / `HTTPS_PROXY`: a proxy would resolve the name itself. |
 | `web.fetch.pages` | Each page's URL, and each of its redirect hops. A refused page is that page's refusal in `failed_pages`; when there is one page, it is the call's refusal. | Yes, as `web.fetch`, one client per page. |
-| `web.render.dom` | The URL the run names, before the browser navigates. After navigation, the address the browser reports for the main-frame response is judged before the page is captured; a page served from a private address (after a redirect, or a re-pointed name) is refused, and one whose address the browser does not report is declined (`provider_declined`). That response is the one the captured DOM belongs to: a page whose main frame moves on to another document, before or while it is read, is declined (`provider_declined`) rather than captured under the first document's URL, status and validators. | No. A browser opens its own sockets and resolves names itself. Redirect hops before the final response, the subresources, fetches and WebSockets a page opens, and a navigation a script starts after the page has loaded are sent by the browser unchecked; they are recorded, not vetted. Containing them takes the network the browser runs in. |
+| `web.render.dom` | The requested URL, routed requests and Chromium redirect targets. Before returning the DOM, the adapter checks every HTTP response's serving address and confirms that the main document still matches the navigation response. An unknown peer or a changed document declines the render. Chromium's synthetic HSTS upgrade has no socket, so the peer check applies to the resulting HTTPS response. | No. Chromium resolves names independently. A peer check prevents capture after an unexpected connection. Deployments still need network policy to restrict connections. |
 
 The guard always applies; there is no opt-out. `search.web` is deliberately
 **not** guarded: its SearXNG instance is an endpoint the operator configured,

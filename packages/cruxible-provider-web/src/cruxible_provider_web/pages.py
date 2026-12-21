@@ -257,6 +257,8 @@ class WebFetchPages:
     ) -> HttpResponse | ProviderResult:
         try:
             return exchange(self._client_factory, context, request, url, timeout_seconds=timeout)
+        except httpx.InvalidURL:
+            return ProviderResult.failed("InvalidURL", "invalid page URL")
         except httpx.HTTPError as exc:
             # One unreachable page is that page's failure, not the call's: the
             # pages already retrieved are still this run's evidence.

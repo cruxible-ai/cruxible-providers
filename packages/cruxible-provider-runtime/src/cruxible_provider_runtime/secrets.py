@@ -16,6 +16,7 @@ inherit, and out of everything that gets persisted — but it is not containment
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -23,6 +24,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from .errors import RefusalCode, refuse
 
@@ -95,8 +97,9 @@ def open_secret_channel(secrets: SecretBundle) -> Iterator[int]:
             limit_bytes=MAX_SECRET_BUNDLE_BYTES,
             refs=sorted(secrets),
         )
+    # Keep close-on-exec in the parent. Only the selected child receives the
+    # read end, through the executor's explicit pass_fds.
     read_fd, write_fd = os.pipe()
-    os.set_inheritable(read_fd, True)
     writer = threading.Thread(target=_write_bundle, args=(write_fd, payload), daemon=True)
     writer.start()
     try:
@@ -113,19 +116,21 @@ def open_secret_channel(secrets: SecretBundle) -> Iterator[int]:
 def read_secrets(fd: int) -> dict[str, str]:
     """Read the credential bundle from the inherited descriptor (provider side)."""
 
-    chunks: list[bytes] = []
     with os.fdopen(fd, "rb", closefd=True) as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    raw = b"".join(chunks)
+        raw = handle.read(MAX_SECRET_BUNDLE_BYTES + 1)
+    if len(raw) > MAX_SECRET_BUNDLE_BYTES:
+        # The executor can reject a bundle before delivery. On the receiving
+        # side, only an unresolved channel is a Protocol 2.0 harness refusal.
+        raise refuse(
+            RefusalCode.UNRESOLVED_SECRET_REF,
+            "secret channel exceeds the credential bundle limit",
+            limit_bytes=MAX_SECRET_BUNDLE_BYTES,
+        )
     if not raw:
         return {}
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise refuse(
             RefusalCode.UNRESOLVED_SECRET_REF,
             "secret channel did not carry valid UTF-8 JSON",
@@ -140,12 +145,37 @@ def read_secrets(fd: int) -> dict[str, str]:
     return dict(document)
 
 
+def _spellings(value: str) -> set[str]:
+    """Include common diagnostic and transport spellings of a credential."""
+
+    if len(value) < 4:
+        # A short transformed substring is too common in unrelated output.
+        return {value}
+    raw = value.encode("utf-8", "surrogatepass")
+    variants = {
+        value,
+        value[::-1],
+        repr(value)[1:-1],
+        repr(raw)[2:-1],
+        quote(raw),
+        quote(raw, safe=""),
+        quote_plus(raw),
+    }
+    for encoded in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+        text = encoded.decode("ascii")
+        variants.update((text, text.rstrip("=")))
+    return variants
+
+
 class Redactor:
     """Scrubs known credential material out of anything about to be persisted."""
 
     def __init__(self, secrets: SecretBundle) -> None:
         # Longest first, so an overlapping shorter value cannot leave a tail.
-        self._values = sorted({value for value in secrets.values() if value}, key=len, reverse=True)
+        self._forms = {value: _spellings(value) for value in secrets.values() if value}
+        self._values = sorted(
+            {form for forms in self._forms.values() for form in forms}, key=len, reverse=True
+        )
 
     def text(self, value: str) -> str:
         for secret in self._values:
@@ -185,11 +215,13 @@ class Redactor:
         because it reads as coverage.
         """
 
-        found: list[str] = []
-        for secret in self._values:
-            if self._contains(value, secret):
-                found.append(secret)
-        return found
+        # Keep reporting the original material to the ref lookup, even when
+        # the representation that survived was encoded.
+        return [
+            secret
+            for secret, forms in self._forms.items()
+            if any(self._contains(value, form) for form in forms)
+        ]
 
     def _contains(self, value: Any, secret: str) -> bool:
         if isinstance(value, str):

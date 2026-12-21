@@ -48,7 +48,7 @@ from .refusals import (
     UNKNOWN_METHOD,
     decline,
 )
-from .series import Series, parse_series
+from .series import MAX_SEASON_LENGTH, Series, parse_series
 
 __all__ = ["DEFAULT_MODIFIED_Z_THRESHOLD", "METHODS", "Anomaly"]
 
@@ -110,10 +110,14 @@ class Anomaly:
                     season_length=list(period),
                 )
             period = period[0]
-        if isinstance(period, bool) or not isinstance(period, int) or period < 2:
+        if (
+            isinstance(period, bool)
+            or not isinstance(period, int)
+            or not 2 <= period <= MAX_SEASON_LENGTH
+        ):
             return decline(
                 INVALID_PARAMETER,
-                "season_length must be an integer of at least 2 for STL",
+                f"season_length must be an integer between 2 and {MAX_SEASON_LENGTH} for STL",
                 season_length=payload.get("season_length"),
             )
         if series.length < 2 * period:

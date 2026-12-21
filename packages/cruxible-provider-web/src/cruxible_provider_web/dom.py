@@ -19,13 +19,9 @@ request, response and websocket events instead, and every endpoint the page
 contacts -- the main frame, a CDN, the API a script queries, a ws/wss stream it
 opens -- reaches the run's egress recorder.
 
-**Private targets.** The URL the run names is vetted before the browser goes
-there, and the address the browser reports for the main-frame response is
-judged before the page is captured; either one on a private, loopback,
-link-local or otherwise non-public address refuses the run
-(``private_or_internal_address``). What the browser contacts in between --
-redirect hops, subresources, script fetches, WebSockets -- is recorded but not
-vetted: see :mod:`.browser`.
+**Private targets.** Browser routes check the destination before sending,
+and a non-public serving address on a response refuses the whole Capture.
+See :mod:`.browser` for the network boundary.
 
 A URL on the reserved ``fixture.invalid`` host is answered from a packaged
 recording's post-assembly DOM rather than a browser; the coordinate says
@@ -36,13 +32,13 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
 
 from cruxible_provider_runtime.acquisition import external_capture_result
 from cruxible_provider_runtime.egress import EgressRecorder
 from cruxible_provider_runtime.errors import Declined, decline
 from cruxible_provider_runtime.provider_api import ProviderResult, ProviderRunContext
 
+from .addresses import require_http_url
 from .browser import PageRenderer, PlaywrightRenderer, RenderedPage
 from .coordinate import COORDINATE_TYPE, SELECTOR_TYPE, http_coordinate
 from .fetch import DEFAULT_MAX_BYTES, MAX_RESPONSE_BYTES, page_weight_class
@@ -66,8 +62,10 @@ class _RecordedRenderer:
 
     name = "recorded"
 
-    def render(self, url: str, *, timeout_seconds: float, recorder: EgressRecorder) -> RenderedPage:
-        del timeout_seconds
+    def render(
+        self, url: str, *, timeout_seconds: float, recorder: EgressRecorder, max_bytes: int
+    ) -> RenderedPage:
+        del timeout_seconds, max_bytes
         recording = recording_for(url)
         if recording is None or recording.rendered_body is None:
             raise decline(
@@ -105,6 +103,7 @@ class WebRenderDom:
                 url,
                 timeout_seconds=max(1.0, context.budgets.wall_clock_seconds * 0.8),
                 recorder=context.egress,
+                max_bytes=max_bytes,
             )
         except Declined as exc:
             return ProviderResult(status="refused", refusal=exc.refusal)
@@ -157,13 +156,7 @@ class WebRenderDom:
 
 def _parse(context: ProviderRunContext) -> tuple[str, str, int]:
     payload = context.input
-    url = payload.get("url")
-    if not isinstance(url, str) or urlsplit(url).scheme.lower() not in {"http", "https"}:
-        raise decline(
-            PROVIDER_DECLINED,
-            "web.render.dom needs an http or https url",
-            **({"url": url} if isinstance(url, str) else {}),
-        )
+    url = require_http_url(payload.get("url"))
     logical_source = payload.get("logical_source", "web.rendered")
     if not isinstance(logical_source, str) or not re.fullmatch(
         r"[a-z][a-z0-9_.-]{0,255}", logical_source

@@ -62,12 +62,14 @@ class Reduce:
 
     @canonical_call
     def __call__(self, context: ProviderRunContext) -> ProviderResult:
-        import polars as pl
-
         payload = context.input
         rows = payload.get("rows")
-        if not isinstance(rows, Sequence) or not rows:
+        if not isinstance(rows, Sequence) or isinstance(rows, str | bytes) or not rows:
             return decline(INVALID_PARAMETER, "rows must be a non-empty array")
+        if not all(isinstance(row, Mapping) for row in rows):
+            return decline(INVALID_PARAMETER, "each row must be an object")
+
+        import polars as pl
 
         frame = pl.DataFrame(list(rows))
         columns = set(frame.columns)

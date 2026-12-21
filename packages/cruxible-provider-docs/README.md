@@ -145,6 +145,21 @@ class than the run declared refuses, and a conversion that recovers no text from
 a document declared born-digital refuses rather than returning an empty Markdown
 file that looks complete.
 
+## Input limits
+
+An inline document may contain up to 16 MiB of decoded bytes. CSV and TSV
+tables may contain up to 10,000 rows, 256 columns and 250,000 cells after
+padding. A record may contain up to 131,072 characters including line endings.
+The adapter escapes pipes and renders line breaks inside cells as `<br>`.
+
+Docling accepts up to 256 pages and uses local PDF and image models. Stage
+them with `docling-tools models download` or set `DOCLING_ARTIFACTS_PATH` to
+the operator's model directory.
+
+OCR accepts a single image of up to 16 million pixels and 16,384 pixels on
+each side. A stricter Pillow pixel limit also applies. The language must be
+one of the pinned PaddleOCR language codes and defaults to `en`.
+
 ## Running the tests
 
 ```sh

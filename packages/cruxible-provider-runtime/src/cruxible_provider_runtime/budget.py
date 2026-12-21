@@ -94,13 +94,13 @@ def enforce_cost_budget(
 
 
 def _terminate(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
+    # The group can still exist after its leader has exited and been reaped.
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
+    except OSError:
+        if process.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):
         process.wait(timeout=5)
 
@@ -117,8 +117,8 @@ def run_with_budget(
     """Run ``argv`` under wall-clock and output-size caps.
 
     Raises a typed refusal on breach; returns the outcome otherwise. The child
-    is placed in its own process group so that a breach kills any grandchildren
-    it spawned rather than orphaning them.
+    runs in its own process group. Cleanup kills remaining group members
+    even when the child exits successfully.
     """
 
     started = time.monotonic()
@@ -207,8 +207,7 @@ def run_with_budget(
                 )
     finally:
         selector.close()
-        if breach is not None or process.poll() is None:
-            _terminate(process)
+        _terminate(process)
         for stream in (process.stdout, process.stderr):
             with contextlib.suppress(OSError):
                 stream.close()

@@ -1,8 +1,8 @@
 """The provider-side process harness.
 
 Run as ``python -m cruxible_provider_runtime.child``: reads a run context from
-stdin, resolves the entrypoint, checks that it serves the run's operation,
-opens the secret channel the run context names, invokes the provider, and
+stdin, drains and closes the secret channel, resolves the entrypoint,
+checks that it serves the run's operation, invokes the provider, and
 writes a result envelope on the process's original standard output.
 
 **Only the harness produces runtime refusals.** A refusal the harness raises
@@ -44,10 +44,12 @@ import contextlib
 import importlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Iterator, Mapping
 from typing import Any, cast
 
+from .container_entry import SECRET_CHANNEL_FD
 from .egress import EgressRecorder
 from .errors import Declined, ProviderErrorPayload, Refusal, RefusalCode, RefusalError, refuse
 from .protocol import PROTOCOL_VERSION, ResultEnvelope, Trace, Unencodable, parse_run_context
@@ -58,6 +60,8 @@ __all__ = ["declared_operations", "main", "reserve_stdout", "resolve_entrypoint"
 
 STDOUT_FD = 1
 STDERR_FD = 2
+# Room for a 32 MiB Capture encoded as base64, plus the run context.
+MAX_RUN_CONTEXT_BYTES = 64 * 1024 * 1024
 
 
 def reserve_stdout() -> int:
@@ -333,7 +337,7 @@ def _declared_run_id(raw: bytes) -> str:
 
     try:
         document = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         return "unknown"
     if isinstance(document, dict) and isinstance(document.get("run_id"), str):
         return str(document["run_id"])
@@ -343,19 +347,55 @@ def _declared_run_id(raw: bytes) -> str:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     envelope_fd = reserve_stdout()
-    raw = sys.stdin.buffer.read()
+    raw = sys.stdin.buffer.read(MAX_RUN_CONTEXT_BYTES + 1)
     secrets: dict[str, str] = {}
     # Constructed before the try, and read on EVERY exit path. An egress record
     # that survives only a successful return is a record a provider can shed by
     # failing: contact an undeclared endpoint, raise, and the comparison the
     # conformance law rests on would have nothing to compare.
     recorder = EgressRecorder()
-    run_id = _declared_run_id(raw)
+    run_id = "unknown"
     try:
+        if len(raw) > MAX_RUN_CONTEXT_BYTES:
+            raise refuse(
+                RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
+                "run context exceeds the input limit",
+                limit_bytes=MAX_RUN_CONTEXT_BYTES,
+            )
+        run_id = _declared_run_id(raw)
         context = parse_run_context(raw)
         run_id = context.run_id
+        # No provider code, including module import, runs with an inherited
+        # bundle still open. Import and construction failures need redaction too.
+        if context.secret_channel is not None:
+            fd = context.secret_channel.fd
+            if fd == envelope_fd:
+                raise refuse(RefusalCode.UNRESOLVED_SECRET_REF, "secret channel was not delivered")
+            os.set_inheritable(fd, False)
+            secrets = read_secrets(fd)
+            missing = [ref.ref for ref in context.secret_channel.refs if ref.ref not in secrets]
+            if missing:
+                raise refuse(
+                    RefusalCode.UNRESOLVED_SECRET_REF,
+                    f"secret channel is missing refs: {missing}",
+                    refs=missing,
+                )
+        elif envelope_fd != SECRET_CHANNEL_FD:
+            # Core's in-process wrapper may own fd 3 (the lease socket).
+            # The shim only passes inheritable memory files or pipes over exec.
+            with contextlib.suppress(OSError):
+                if os.get_inheritable(SECRET_CHANNEL_FD):
+                    mode = os.fstat(SECRET_CHANNEL_FD).st_mode
+                    if stat.S_ISREG(mode) or stat.S_ISFIFO(mode):
+                        os.close(SECRET_CHANNEL_FD)
         if "--entrypoint" in args:
-            named = args[args.index("--entrypoint") + 1]
+            position = args.index("--entrypoint") + 1
+            if position >= len(args):
+                raise refuse(
+                    RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
+                    "--entrypoint requires a value",
+                )
+            named = args[position]
             if named != context.entrypoint:
                 raise refuse(
                     RefusalCode.PROVIDER_PROTOCOL_VIOLATION,
@@ -375,15 +415,6 @@ def main(argv: list[str] | None = None) -> int:
                 operation=context.operation,
                 declared=list(operations),
             )
-        if context.secret_channel is not None:
-            secrets = read_secrets(context.secret_channel.fd)
-            missing = [ref.ref for ref in context.secret_channel.refs if ref.ref not in secrets]
-            if missing:
-                raise refuse(
-                    RefusalCode.UNRESOLVED_SECRET_REF,
-                    f"secret channel is missing refs: {missing}",
-                    refs=missing,
-                )
         provider_context = ProviderRunContext(
             run_id=context.run_id,
             operation=context.operation,
@@ -454,8 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     # Flush whatever the provider left buffered on the redirected stream first,
     # so its noise cannot arrive after the process has been reaped, and write the
     # envelope on the descriptor nothing else can reach.
-    with contextlib.suppress(ValueError, OSError):
-        sys.stdout.flush()
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(ValueError, OSError):
+            stream.flush()
     with os.fdopen(envelope_fd, "wb", closefd=True) as out:
         out.write(payload)
         out.flush()
@@ -463,4 +495,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover - process entry
-    os._exit(main())
+    # The executor wraps run_module in a finally block to reap descendants.
+    raise SystemExit(main())

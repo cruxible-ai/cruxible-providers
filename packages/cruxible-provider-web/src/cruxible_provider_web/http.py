@@ -32,6 +32,7 @@ endpoint the operator configured.
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
@@ -44,9 +45,10 @@ import httpx
 from cruxible_provider_runtime.egress import EgressRecorder, normalize_endpoint
 from cruxible_provider_runtime.errors import decline
 
-from .addresses import AddressGuard, Resolver
+from .addresses import AddressGuard, Resolver, require_http_url
 from .operations import (
     CROSS_ORIGIN_CREDENTIALED_REDIRECT,
+    PROVIDER_DECLINED,
     REDIRECT_LIMIT,
     UNSUPPORTED_REDIRECT_SCHEME,
 )
@@ -63,6 +65,7 @@ __all__ = [
     "default_client_factory",
     "guarded_client_factory",
     "packaged_recording_transport",
+    "valid_credential_value",
 ]
 
 
@@ -87,6 +90,12 @@ two URLs differing by a session parameter are the same place.
 """
 
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def valid_credential_value(value: str) -> bool:
+    """Reject values the HTTP stack could echo in a header validation error."""
+
+    return bool(value) and value.isascii() and value.isprintable() and value == value.strip()
 
 
 class ResponseTooLarge(Exception):
@@ -138,8 +147,9 @@ class RecordingClient:
             # docstring: automatic following discloses a caller-named credential
             # header to the destination before this client can look at it.
             follow_redirects=False,
+            trust_env=False,
             transport=transport,
-            headers={"user-agent": USER_AGENT},
+            headers={"user-agent": USER_AGENT, "accept-encoding": "gzip, deflate"},
             event_hooks={"request": [lambda request: recorder.record(str(request.url))]},
         )
 
@@ -153,7 +163,12 @@ class RecordingClient:
         self._client.close()
 
     def get(
-        self, url: str, *, headers: Mapping[str, str] | None = None, cap_bytes: int
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        cap_bytes: int,
+        same_origin_only: bool = False,
     ) -> HttpResponse:
         """GET ``url``, following its redirect chain, reading at most ``cap_bytes``.
 
@@ -177,17 +192,29 @@ class RecordingClient:
         """
 
         carried = dict(headers or {})
-        target = url
+        target = require_http_url(url)
         for _ in range(MAX_REDIRECTS + 1):
             self.vet(target)
-            with self._client.stream("GET", target, headers=carried) as response:
-                location = response.headers.get("location")
-                if response.status_code not in REDIRECT_STATUSES or not location:
-                    return self._read(response, cap_bytes)
-                response.close()
+            # Each hop carries only credentials explicitly supplied by the adapter.
+            self._client.cookies.clear()
+            try:
+                with self._client.stream("GET", target, headers=carried) as response:
+                    location = response.headers.get("location")
+                    if response.status_code not in REDIRECT_STATUSES or not location:
+                        return self._read(response, cap_bytes)
+            except httpx.InvalidURL as exc:
+                raise decline(PROVIDER_DECLINED, "invalid HTTP URL") from exc
+            except httpx.RemoteProtocolError as exc:
+                # httpx parses Location even with follow_redirects=False.
+                if not isinstance(exc.__context__, httpx.InvalidURL):
+                    raise
+                raise decline(PROVIDER_DECLINED, "invalid redirect URL") from exc
             # Outside the `with`: the hop is decided on what the origin said, and
             # the connection it said it on is of no further use.
-            target = _next_hop(str(response.url), location, credentialed=bool(carried))
+            current = str(response.url)
+            target = _next_hop(current, location, credentialed=bool(carried))
+            if same_origin_only and normalize_endpoint(current) != normalize_endpoint(target):
+                raise decline(PROVIDER_DECLINED, "redirect left the configured instance origin")
         raise decline(
             REDIRECT_LIMIT,
             f"the redirect chain did not settle within {MAX_REDIRECTS} hops",
@@ -203,21 +230,72 @@ class RecordingClient:
             self._guard.vet(url)
 
     def _read(self, response: httpx.Response, cap_bytes: int) -> HttpResponse:
-        chunks: list[bytes] = []
-        read = 0
-        for chunk in response.iter_bytes():
-            read += len(chunk)
-            if read > cap_bytes:
-                response.close()
-                raise ResponseTooLarge(cap_bytes, read)
-            chunks.append(chunk)
         return HttpResponse(
             status_code=response.status_code,
             headers={key.lower(): value for key, value in response.headers.items()},
-            body=b"".join(chunks),
+            body=_bounded_body(response, cap_bytes),
             final_url=str(response.url),
             from_recording=self._recording_id,
         )
+
+
+def _bounded_body(response: httpx.Response, cap_bytes: int) -> bytes:
+    """Bound both wire and decoded bytes, including the first inflate call.
+
+    httpx's iter_bytes() expands an entire chunk before yielding it. Read raw
+    chunks and give zlib at most one byte beyond the remaining allowance.
+    """
+
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"identity", "gzip", "deflate"}:
+        raise decline(PROVIDER_DECLINED, "unsupported or stacked HTTP content encoding")
+    if response.is_stream_consumed:
+        # In-memory transports can hand us an already decoded response.
+        if len(response.content) > cap_bytes:
+            raise ResponseTooLarge(cap_bytes, len(response.content))
+        return response.content
+
+    decoder = None
+    if encoding != "identity":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
+    try_raw_deflate = encoding == "deflate"
+    prefix = b""
+    body = bytearray()
+    raw_bytes = 0
+    for chunk in response.iter_raw():
+        raw_bytes += len(chunk)
+        if raw_bytes > cap_bytes:
+            raise ResponseTooLarge(cap_bytes, raw_bytes)
+        if decoder is None:
+            body.extend(chunk)
+            continue
+        if try_raw_deflate:
+            # Some servers omit the two-byte zlib header. Keep a split
+            # first byte so a raw RFC 1951 retry sees the entire prefix.
+            chunk = prefix + chunk
+            if len(chunk) < 2:
+                prefix = chunk
+                continue
+        while chunk:
+            try:
+                decoded = decoder.decompress(chunk, min(65536, cap_bytes - len(body) + 1))
+            except zlib.error as exc:
+                if try_raw_deflate:
+                    try_raw_deflate = False
+                    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+                    continue
+                raise decline(PROVIDER_DECLINED, "invalid compressed HTTP response") from exc
+            try_raw_deflate = False
+            if len(body) + len(decoded) > cap_bytes:
+                raise ResponseTooLarge(cap_bytes, len(body) + len(decoded))
+            body.extend(decoded)
+            if decoder.unused_data:
+                raise decline(PROVIDER_DECLINED, "trailing data in compressed HTTP response")
+            chunk = decoder.unconsumed_tail
+    # A complete stream needs no unbounded flush. Never accept a partial body.
+    if decoder is not None and raw_bytes > 0 and not decoder.eof:
+        raise decline(PROVIDER_DECLINED, "incomplete compressed HTTP response")
+    return bytes(body)
 
 
 def _next_hop(current: str, location: str, *, credentialed: bool) -> str:
@@ -239,14 +317,21 @@ def _next_hop(current: str, location: str, *, credentialed: bool) -> str:
     nothing. httpx makes the same exception, for the same reason.
     """
 
-    destination = str(httpx.URL(current).join(location))
-    if urlsplit(destination).scheme not in {"http", "https"}:
+    try:
+        destination = str(httpx.URL(current).join(location))
+        parts = urlsplit(destination)
+        if parts.username is not None or parts.password is not None:
+            raise decline(PROVIDER_DECLINED, "redirect URLs cannot contain userinfo")
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise decline(PROVIDER_DECLINED, "invalid redirect URL") from exc
+    if parts.scheme not in {"http", "https"}:
         raise decline(
             UNSUPPORTED_REDIRECT_SCHEME,
             "the origin redirected to a scheme this adapter does not retrieve",
             url=current,
             redirect_to=destination,
         )
+    require_http_url(destination)
     if credentialed and _crosses_origin(current, destination):
         raise decline(
             CROSS_ORIGIN_CREDENTIALED_REDIRECT,
@@ -333,8 +418,8 @@ class PinnedTransport(httpx.HTTPTransport):
     def __init__(
         self, guard: AddressGuard, *, network_backend: httpcore.NetworkBackend | None = None
     ) -> None:
-        ssl_context = httpx.create_ssl_context()
-        super().__init__(verify=ssl_context)
+        ssl_context = httpx.create_ssl_context(trust_env=False)
+        super().__init__(verify=ssl_context, trust_env=False)
         self._pool = httpcore.ConnectionPool(
             ssl_context=ssl_context,
             network_backend=_PinnedBackend(guard, network_backend or httpcore.SyncBackend()),

@@ -1,8 +1,7 @@
 """The opt-in real-engine lane for the document plane.
 
 ``pytest -m engine``. Never part of the default run and never part of the default
-CI lane: everything here needs a per-engine extra installed and, on first use, a
-model download.
+CI lane. The engine extras and local models are installed before conversion.
 
 This lane is what makes the recordings honest. The default lane replays a
 recorded engine response for a document shipped in the distribution; these tests
@@ -20,8 +19,11 @@ from __future__ import annotations
 import re
 
 import pytest
+from cruxible_provider_docs import engines
 from cruxible_provider_docs.engines import DoclingMarkdownEngine, PaddleOcrEngine
 from cruxible_provider_docs.recordings import load_document, load_recordings
+from cruxible_provider_runtime.egress import no_network
+from cruxible_provider_runtime.errors import Declined
 
 pytestmark = pytest.mark.engine
 
@@ -73,6 +75,20 @@ def test_the_conversion_recording_still_describes_what_docling_does(recording_id
             f"the recording for {recording_id!r} claims text the engine no longer produces: "
             f"{sentence!r}"
         )
+
+
+@pytest.mark.usefixtures("docling_available")
+def test_docling_rejects_excess_pages_before_model_inference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recording, data = load_document("pdf-short")
+    assert recording.output["page_count"] == 3
+    monkeypatch.setattr(engines, "MAX_DOCUMENT_PAGES", 1)
+    with no_network(), pytest.raises(Declined) as caught:
+        DoclingMarkdownEngine().convert(
+            data, filename=recording.document.filename, media_type=recording.document.media_type
+        )
+    assert caught.value.code == "provider_declined"
 
 
 @pytest.mark.usefixtures("paddleocr_available")
